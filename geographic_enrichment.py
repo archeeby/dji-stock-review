@@ -24,6 +24,7 @@ from workspace_paths import data_root, same_export
 ENDPOINT = "https://ovp.dresel.systems/api/interpreter"
 USER_AGENT = "DroneStockLocal/1.1 (+https://github.com/archeeby/dji-stock-review)"
 MAX_REQUESTS = 4
+ENRICHED_KEYWORD_LIMIT = 49
 FIELDS = ("title", "description", "keywords")
 SUBJECTS = {
     "beach": (r"beach(?:es)?", ('["natural"="beach"]["name"]',)),
@@ -261,25 +262,39 @@ def _editable_keywords(generated: dict, review: dict) -> bool:
     return current == keywords(generated.get("keywords", [])) or _has_locality_keywords(review)
 
 
-def _with_geographic_keywords(current, geographic: list, *, only_missing: bool = False):
+def _with_geographic_keywords(current: str | list, geographic: list) -> str | list:
+    """Keep the first spelling of each existing term and append within capacity."""
     words = keywords(current)
     if not words:
         return current
-    existing = {word.casefold(): word for word in reversed(words)}
-    terms = {}
+
+    unique = {}
+    for word in words:
+        unique.setdefault(word.casefold(), word)
+    duplicates = len(unique) != len(words)
+    remaining = ENRICHED_KEYWORD_LIMIT - len(unique)
+    if remaining <= 0:
+        return ", ".join(unique.values()) if duplicates else current
+
+    additions = []
     for term in geographic:
         if not isinstance(term, str):
             continue
         term = term.strip()
         key = term.casefold()
         if (0 < len(term) <= 35 and len(term.split()) <= 4 and "," not in term and ":" not in term
-                and key not in {"unknown", "n/a", "none"}):
-            terms.setdefault(key, existing.get(key, term) if only_missing else term)
-    if not terms or (only_missing and terms.keys() <= existing.keys()):
+                and key not in {"unknown", "n/a", "none"} and key not in unique):
+            additions.append(term)
+            unique[key] = term
+            if len(additions) == remaining:
+                break
+    if duplicates:
+        return ", ".join(unique.values())
+    if not additions:
         return current
-    for word in words:
-        terms.setdefault(word.casefold(), word)
-    return ", ".join(list(terms.values())[:32])
+    prefix = current if isinstance(current, str) else ", ".join(words)
+    separator = " " if prefix.rstrip().endswith(",") else ", "
+    return prefix + separator + ", ".join(additions)
 
 
 def _locality_fallback(result: dict, generated: dict, review: dict, reason: str) -> dict:
@@ -289,7 +304,6 @@ def _locality_fallback(result: dict, generated: dict, review: dict, reason: str)
         place = result["locality"]
         words = _with_geographic_keywords(
             before["keywords"], [place.get(key) for key in ("city", "region", "country")],
-            only_missing=True,
         )
         if words != before["keywords"]:
             after = dict(before, keywords=words)
@@ -315,7 +329,7 @@ def _propose(generated: dict, review: dict, obj: dict, locality: dict) -> dict:
 
     if _editable_keywords(generated, review):
         aliases = obj["tags"].get("alt_name", "").split(";")
-        geographic = [primary, local, locality.get("city"), locality.get("country"), *aliases]
+        geographic = [primary, local, *aliases, locality.get("city"), locality.get("country")]
         after["keywords"] = _with_geographic_keywords(before["keywords"], geographic)
     return after
 

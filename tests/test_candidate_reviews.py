@@ -170,7 +170,10 @@ class CandidateReviewTests(unittest.TestCase):
     def test_geographic_links_and_edits_survive_decision_and_undo(self):
         object_record = {"name": "Test Bridge", "gps": [44.3, 15.6]}
         key = cr.key_for('source.MP4', 'auto_01')
-        self.path.write_text(json.dumps({key: {"geographic_object": object_record}}))
+        enriched_keywords = ", ".join([f"scene {i}" for i in range(46)]
+                                      + ["aerial view", "drone footage", "Test Bridge"])
+        self.path.write_text(json.dumps({key: {"geographic_object": object_record,
+                                                "keywords": enriched_keywords}}))
         with patch("geographic_enrichment.source_gps", return_value=(44.2, 15.5)), self.ui() as (app, _):
             markdown = [element.value for element in app.markdown]
             self.assertTrue(any("[Drone GPS](https://www.google.com/maps/search/?api=1&query=44.2,15.5)" in line
@@ -179,8 +182,10 @@ class CandidateReviewTests(unittest.TestCase):
             app.text_input[0].set_value("My title").run()
             self.click(app, "✅ Approve")
             self.assertEqual(self.reviews()[key]["geographic_object"], object_record)
+            self.assertEqual(self.reviews()[key]["keywords"], enriched_keywords)
             self.click(app, "↶ Undo")
             self.assertEqual(self.reviews()[key]["geographic_object"], object_record)
+            self.assertEqual(self.reviews()[key]["keywords"], enriched_keywords)
             self.assertEqual(self.reviews()[key]["title"], "My title")
 
     def test_undo_preserves_all_fields_after_auto_navigation(self):

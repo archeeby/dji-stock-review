@@ -66,13 +66,14 @@ class GeographicEnrichmentTests(unittest.TestCase):
         result = self.evaluate([bridge(), bridge(), bridge(2)], {"title": "My red arch bridge"})
         self.assertEqual(result["after"]["title"], "My red arch bridge")
         self.assertIn("Maslenički most", result["after"]["description"])
-        self.assertEqual(result["after"]["keywords"], "Maslenički most, Posedarje, Croatia, bridge, rocky valley")
+        self.assertEqual(result["after"]["keywords"], "Croatia, bridge, rocky valley, Maslenički most, Posedarje")
         self.assertEqual(len(result["candidates"]), 1)
         self.assertEqual(len(result["object"]["osm"]), 2)
-        original = dict(TEXT, keywords=["bridge", "rocky valley", "Bridge"])
+        original = dict(TEXT, keywords=["Bridge", "rocky valley", " bridge ", "most", "overpass"])
         lookup = self.lookup({Overpass.key(GPS, "bridge", 500): [bridge()]})
-        deduped = enrich_metadata(original, {}, GPS, lookup, {})
-        self.assertEqual(deduped["after"]["keywords"].lower().split(", ").count("bridge"), 1)
+        merged = enrich_metadata(original, {}, GPS, lookup, {})
+        self.assertEqual(merged["after"]["keywords"],
+                         "Bridge, rocky valley, most, overpass, Maslenički most")
 
     def test_prefers_english_name_and_keeps_distinct_local_name_in_description(self):
         tagged = bridge(**{"name:en": "Maslenica Bridge"})
@@ -105,17 +106,68 @@ class GeographicEnrichmentTests(unittest.TestCase):
         self.assertTrue(result["after"]["title"].startswith("Maslenički most — "))
         self.assertTrue(result["after"]["description"].startswith("At Maslenički most, "))
 
-    def test_geographic_keywords_are_prioritized_and_aliases_deduplicated(self):
+    def test_32_existing_keywords_keep_order_and_only_distinct_additions_are_appended(self):
         tagged = bridge(**{"name:en": "Maslenica Bridge",
                            "alt_name": "Stari maslenički most; STARI MASLENIČKI MOST; Maslenica Bridge"})
         words = ["CROATIA", "posedarje", "bridge", *[f"scene {i}" for i in range(29)]]
         result = self.evaluate([tagged], metadata=dict(TEXT, keywords=words))
         proposed = result["after"]["keywords"].split(", ")
-        self.assertEqual(proposed[:5], ["Maslenica Bridge", "Maslenički most", "Posedarje",
-                                        "Croatia", "Stari maslenički most"])
-        self.assertEqual(len(proposed), 32)
-        self.assertEqual(len({word.casefold() for word in proposed}), 32)
+        self.assertEqual(proposed, [*words, "Maslenica Bridge", "Maslenički most", "Stari maslenički most"])
+        self.assertEqual(len({word.casefold() for word in proposed}), 35)
         self.assertNotIn("Stari maslenički most", result["after"]["title"])
+
+    def test_named_object_gives_the_last_slot_to_its_primary_name(self):
+        tagged = bridge(**{"name:en": "Maslenica Bridge", "alt_name": "Old Crossing"})
+        words = [f"scene {i}" for i in range(46)] + ["aerial view", "drone footage"]
+        result = self.evaluate([tagged], metadata=dict(TEXT, keywords=words))
+        self.assertEqual(result["after"]["keywords"].split(", "), [*words, "Maslenica Bridge"])
+
+    def test_full_and_legacy_over_limit_lists_stay_unchanged(self):
+        for count in (49, 52):
+            with self.subTest(count=count):
+                words = [f"scene {i}" for i in range(count - 2)] + ["aerial view", "drone footage"]
+                metadata = dict(TEXT, keywords=words)
+                named = self.evaluate([bridge()], metadata=metadata)
+                self.assertEqual(named["after"]["keywords"], words)
+                self.assertIn("Maslenički most", named["after"]["title"])
+                self.assertEqual(named["object"]["name"], "Maslenički most")
+                locality = self.evaluate([], metadata=metadata)
+                self.assertEqual(locality["after"]["keywords"], words)
+                self.assertIsNone(locality["proposal"])
+
+    def test_deduplication_frees_the_last_slot_for_primary_name(self):
+        tagged = bridge(**{"name:en": "Maslenica Bridge", "alt_name": "Old Crossing"})
+        unique = [f"scene {i}" for i in range(46)] + ["Aerial View", "drone footage"]
+        words = [*unique, " aerial view "]
+        result = self.evaluate([tagged], metadata=dict(TEXT, keywords=words))
+        self.assertEqual(result["after"]["keywords"].split(", "), [*unique, "Maslenica Bridge"])
+
+    def test_over_limit_deduplication_keeps_all_unique_existing_terms(self):
+        words = [f"scene {i}" for i in range(49)] + ["Aerial View", "drone footage"]
+        metadata = dict(TEXT, keywords=[*words, " aerial view ", "DRONE FOOTAGE"])
+        for elements in ([bridge()], []):
+            result = self.evaluate(elements, metadata=metadata)
+            self.assertEqual(result["after"]["keywords"].split(", "), words)
+
+    def test_locality_deduplication_is_idempotent_without_new_geography(self):
+        lookup = self.lookup({Overpass.key(GPS, "bridge", 500): []})
+        place = {"city": "Šibenik", "country": "Croatia"}
+        original = "Šibenik, Croatia, aerial view,  CROATIA  , Sibenik, AERIAL VIEW"
+        metadata = dict(TEXT, keywords=original)
+        result = enrich_metadata(metadata, {}, GPS, lookup, place)
+        expected = "Šibenik, Croatia, aerial view, Sibenik"
+        self.assertEqual(result["proposal"], "locality-only")
+        self.assertEqual(result["after"]["keywords"], expected)
+        review = {"keywords": expected, "geographic_locality_keywords": expected}
+        again = enrich_metadata(metadata, review, GPS, lookup, place)
+        self.assertIsNone(again["proposal"])
+        self.assertEqual(again["after"]["keywords"], expected)
+
+    def test_local_alias_and_locality_order_with_available_capacity(self):
+        tagged = bridge(**{"name:en": "Maslenica Bridge", "alt_name": "Old Crossing"})
+        proposed = self.evaluate([tagged])["after"]["keywords"].split(", ")
+        self.assertEqual(proposed, [*TEXT["keywords"], "Maslenica Bridge",
+                                    "Maslenički most", "Old Crossing", "Posedarje"])
 
     def test_alias_is_not_identity_evidence(self):
         tagged = bridge(colour="blue", **{"alt_name": "Old Crossing"})
@@ -124,7 +176,7 @@ class GeographicEnrichmentTests(unittest.TestCase):
 
     def test_naming_policy_keeps_manually_edited_fields(self):
         tagged = bridge(**{"name:en": "Maslenica Bridge", "alt_name": "Old Crossing"})
-        review = {"description": "My description of the red bridge.", "keywords": "manual, Bridge"}
+        review = {"description": "My description of the red bridge.", "keywords": "manual, Bridge, bridge"}
         result = self.evaluate([tagged], review)
         self.assertEqual(result["after"]["description"], review["description"])
         self.assertEqual(result["after"]["keywords"], review["keywords"])
@@ -194,8 +246,7 @@ class GeographicEnrichmentTests(unittest.TestCase):
         words = result["after"]["keywords"].split(", ")
         self.assertEqual(result["proposal"], "locality-only")
         self.assertIsNone(result["object"])
-        self.assertEqual(words[:2], ["Lozovac", "CROATIA"])
-        self.assertEqual(len(words), 32)
+        self.assertEqual(words, [*full["keywords"], "Lozovac"])
         again = enrich_metadata(full, {"keywords": result["after"]["keywords"],
                                        "geographic_locality_keywords": result["after"]["keywords"]},
                                 GPS, lookup, place)
@@ -249,11 +300,13 @@ class GeographicEnrichmentTests(unittest.TestCase):
         folder = root / "metadata/videos/folder"
         clips = [{"id": clip, "start": 2, "end": 8} for clip in ("approved", "pending", "rejected")]
         atomic_json(folder / "clip_candidates.json", {"clips": clips, "source": source.name})
+        words = [f"scene {i}" for i in range(46)] + ["aerial view", "drone footage"]
+        stock = dict(TEXT, keywords=words)
         for clip in clips:
-            atomic_json(folder / "stock_metadata" / (clip["id"] + ".json"), {"metadata": TEXT})
+            atomic_json(folder / "stock_metadata" / (clip["id"] + ".json"), {"metadata": stock})
         reviews_path = folder / "reviews.json"
         reviews = {"drone_approved.mp4": {"status": "approved", "start": 3, "end": 9,
-                                          "note": "keep", "keywords": "hand,edited"},
+                                          "note": "keep", "title": "My edited red arch bridge title"},
                    "drone_rejected.mp4": {"status": "rejected"}}
         atomic_json(reviews_path, reviews)
         export = root / "exports/approved/folder/drone_approved.mp4"
@@ -266,7 +319,7 @@ class GeographicEnrichmentTests(unittest.TestCase):
         csv_path = export.with_name("approved_metadata.csv")
         with csv_path.open("w", newline="") as file:
             csv.writer(file).writerows([["Filename", "Title", "Description", "Keywords"],
-                                        [export.name, TEXT["title"], TEXT["description"], "hand,edited"]])
+                                        [export.name, reviews["drone_approved.mp4"]["title"], stock["description"], ", ".join(words)]])
         protected = [source, reviews_path, export, manifest, csv_path,
                      folder / "stock_metadata/approved.json"]
         original = [path.read_bytes() for path in protected]
@@ -293,9 +346,12 @@ class GeographicEnrichmentTests(unittest.TestCase):
         self.assertNotIn("status", saved["drone_pending.mp4"])
         exported = json.loads(manifest.read_text())
         self.assertTrue(same_export(exported, spec, root))
-        self.assertEqual(exported["metadata"]["Keywords"], "hand,edited")
+        expected = ", ".join([*words, "Maslenički most"])
+        self.assertEqual(saved["drone_approved.mp4"]["keywords"], expected)
+        self.assertEqual(saved["drone_pending.mp4"]["keywords"], expected)
+        self.assertEqual(exported["metadata"]["Keywords"], expected)
         with csv_path.open(newline="") as file:
-            self.assertEqual(next(csv.DictReader(file))["Keywords"], "hand,edited")
+            self.assertEqual(next(csv.DictReader(file))["Keywords"], expected)
         self.assertEqual(export.read_bytes(), original[2])
         self.assertEqual(source.read_bytes(), original[0])
         self.assertEqual(protected[-1].read_bytes(), original[-1])
