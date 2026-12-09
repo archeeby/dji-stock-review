@@ -82,6 +82,8 @@ def same_export(existing: dict | None, expected: dict, root: Path) -> bool:
     """A workspace move alone must not trigger re-encoding an existing export."""
     if existing is None:
         return False
-    actual = dict(existing)
-    actual["source"] = str(relocated_source(str(actual.get("source", "")), root))
-    return actual == expected
+    actual = {key: value for key, value in existing.items() if key != "metadata"}
+    actual["source"] = str(relocated_source(str(actual.get("source", "")), root).resolve())
+    target = dict(expected)
+    target["source"] = str(Path(target["source"]).resolve())
+    return actual == target

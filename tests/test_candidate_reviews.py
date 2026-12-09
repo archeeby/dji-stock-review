@@ -167,6 +167,22 @@ class CandidateReviewTests(unittest.TestCase):
         for name, count in [('Approved', approved), ('Rejected', rejected), ('Pending', pending)]:
             self.assertIn(f'{name}: {count}', labels)
 
+    def test_geographic_links_and_edits_survive_decision_and_undo(self):
+        object_record = {"name": "Test Bridge", "gps": [44.3, 15.6]}
+        key = cr.key_for('source.MP4', 'auto_01')
+        self.path.write_text(json.dumps({key: {"geographic_object": object_record}}))
+        with patch("geographic_enrichment.source_gps", return_value=(44.2, 15.5)), self.ui() as (app, _):
+            markdown = [element.value for element in app.markdown]
+            self.assertTrue(any("[Drone GPS](https://www.google.com/maps/search/?api=1&query=44.2,15.5)" in line
+                                and "[Geographic object](https://www.google.com/maps/search/?api=1&query=44.3,15.6)" in line
+                                for line in markdown))
+            app.text_input[0].set_value("My title").run()
+            self.click(app, "✅ Approve")
+            self.assertEqual(self.reviews()[key]["geographic_object"], object_record)
+            self.click(app, "↶ Undo")
+            self.assertEqual(self.reviews()[key]["geographic_object"], object_record)
+            self.assertEqual(self.reviews()[key]["title"], "My title")
+
     def test_undo_preserves_all_fields_after_auto_navigation(self):
         for decision in ('✅ Approve', '❌ Reject'):
             with self.subTest(decision=decision):
@@ -223,7 +239,8 @@ class CandidateReviewTests(unittest.TestCase):
     def test_preview_minimum_reset_and_candidate_edit_isolation(self):
         with self.ui() as (app, run):
             app.number_input[0].set_value(2.0).run()
-            command = run.call_args.args[0]
+            command = next(call.args[0] for call in reversed(run.call_args_list)
+                           if call.args[0][0] == "ffmpeg")
             self.assertEqual(command[command.index('-ss') + 1], '2.0')
             self.assertEqual(command[command.index('-t') + 1], '8.0')
             app.number_input[1].set_value(3.0).run()
@@ -426,7 +443,8 @@ class CandidateReviewTests(unittest.TestCase):
                         self.assertGreaterEqual(a, 0)
                         self.assertGreaterEqual(b - a, 5.0 - 1e-9)
                         self.assertLessEqual(b, duration)
-                        command = run.call_args.args[0]
+                        command = next(call.args[0] for call in reversed(run.call_args_list)
+                                       if call.args[0][0] == "ffmpeg")
                         preview_start = float(command[command.index('-ss') + 1])
                         preview_length = float(command[command.index('-t') + 1])
                         self.assertLessEqual(preview_start + preview_length, duration)

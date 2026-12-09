@@ -1,5 +1,7 @@
 """Candidate-scoped review identity, status, and reversible JSON updates."""
 import copy
+from contextlib import contextmanager
+import fcntl
 import json
 from pathlib import Path
 
@@ -29,30 +31,41 @@ def atomic_json(path, value):
     temp.replace(path)
 
 
+@contextmanager
+def review_lock(path):
+    """Serialize review updates with CLI enrichment without locking readers."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_suffix(".lock").open("a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def save_review(path, source, clip_id, value):
-    reviews = json.loads(path.read_text()) if path.is_file() else {}
-    key = key_for(source, clip_id)
-    # Snapshot the exact stored key, not a fallback record. Undo then restores
-    # legacy data by removing the override, preserving the original JSON shape.
-    action = {"key": key, "existed": key in reviews,
-              "previous_status": review_status(get_review(reviews, source, clip_id)),
-              "previous": copy.deepcopy(reviews.get(key))}
-    reviews[key] = copy.deepcopy(value)
-    atomic_json(path, reviews)
-    return action
+    with review_lock(path):
+        reviews = json.loads(path.read_text()) if path.is_file() else {}
+        key = key_for(source, clip_id)
+        # Snapshot the exact stored key, not a fallback record. Undo then restores
+        # legacy data by removing the override, preserving the original JSON shape.
+        action = {"key": key, "existed": key in reviews,
+                  "previous_status": review_status(get_review(reviews, source, clip_id)),
+                  "previous": copy.deepcopy(reviews.get(key))}
+        reviews[key] = copy.deepcopy(value)
+        atomic_json(path, reviews)
+        return action
 
 
 def undo_review(path, action, preserve_edits=False):
-    reviews = json.loads(path.read_text()) if path.is_file() else {}
-    if preserve_edits:
-        # Undo the decision while retaining the latest candidate edits, including
-        # edits saved after the decision. Other candidate keys remain untouched.
-        restored = copy.deepcopy(reviews.get(action["key"], {}))
-        restored["status"] = action.get("previous_status", review_status(action["previous"] or {}))
-        reviews[action["key"]] = restored
-    elif action["existed"]:
-        reviews[action["key"]] = action["previous"]
-    else:
-        reviews.pop(action["key"], None)
-    atomic_json(path, reviews)
-    return reviews.get(action["key"], {})
+    with review_lock(path):
+        reviews = json.loads(path.read_text()) if path.is_file() else {}
+        if preserve_edits:
+            # Undo the decision while retaining the latest candidate edits, including
+            # edits saved after the decision. Other candidate keys remain untouched.
+            restored = copy.deepcopy(reviews.get(action["key"], {}))
+            restored["status"] = action.get("previous_status", review_status(action["previous"] or {}))
+            reviews[action["key"]] = restored
+        elif action["existed"]:
+            reviews[action["key"]] = action["previous"]
+        else:
+            reviews.pop(action["key"], None)
+        atomic_json(path, reviews)
+        return reviews.get(action["key"], {})

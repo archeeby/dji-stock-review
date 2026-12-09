@@ -1,0 +1,302 @@
+import csv
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+from urllib.error import URLError
+
+from candidate_reviews import atomic_json
+from geographic_enrichment import (Overpass, enrich_metadata, map_url, nearest_point,
+                                   run, subject)
+from resolve_location import get_gps, valid_gps
+from workspace_paths import same_export
+
+
+GPS = (44.22, 15.53)
+TEXT = {
+    "title": "Red Arch Bridge over a Rocky Valley",
+    "description": "A red arch bridge spans a rocky waterway.",
+    "keywords": ["Croatia", "bridge", "rocky valley"],
+}
+
+
+def bridge(osm_id=1, name="Maslenički most", **tags):
+    return {"type": "way", "id": osm_id, "lat": 44.221, "lon": 15.53,
+            "tags": {"name": name, "bridge:structure": "arch", "colour": "red", **tags}}
+
+
+class GeographicEnrichmentTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.cache = self.root / "lookup.json"
+
+    def lookup(self, entries):
+        self.cache.write_text(json.dumps(entries))
+        return Overpass(self.cache)
+
+    def evaluate(self, elements, review=None, metadata=TEXT):
+        lookup = self.lookup({Overpass.key(GPS, "bridge", 500): elements})
+        return enrich_metadata(metadata, review or {}, GPS, lookup,
+                               {"city": "Posedarje", "country": "Croatia"})
+
+    def test_valid_gps_and_maps(self):
+        for invalid in [(0, 0), (False, 1), (float("nan"), 1), (50, 181), (None, 1)]:
+            self.assertFalse(valid_gps(*invalid))
+            self.assertIsNone(map_url(invalid))
+        self.assertEqual(map_url(GPS), "https://www.google.com/maps/search/?api=1&query=44.22,15.53")
+        with patch("resolve_location._cached_enrichment", return_value=None), patch(
+            "resolve_location.subprocess.run"
+        ) as process:
+            process.return_value.stdout = "[]"
+            self.assertIsNone(get_gps(self.root / "original.MP4"))
+
+    def test_subject_selection(self):
+        self.assertEqual(subject(TEXT), "bridge")
+        self.assertIsNone(subject(dict(TEXT, title="Coastal Cityscape with Beach", description="A beach fronts the city")))
+        self.assertEqual(subject(dict(TEXT, title="Historic Castle and Cityscape")), "castle")
+        self.assertEqual(subject(dict(TEXT, title="Beach Swimming and Distant Mountains")), "beach")
+        self.assertEqual(subject(dict(TEXT, title="Mountain Valley with River")), "river")
+        self.assertEqual(subject(dict(TEXT, title="From Above", description="", keywords=["lake"])), "lake")
+        self.assertIsNone(subject(dict(TEXT, title="Lake and River", description="Lake and river")))
+
+    def test_match_deduplicates_and_preserves_manual_fields(self):
+        result = self.evaluate([bridge(), bridge(), bridge(2)], {"title": "My red arch bridge"})
+        self.assertEqual(result["after"]["title"], "My red arch bridge")
+        self.assertIn("Maslenički most", result["after"]["description"])
+        self.assertEqual(result["after"]["keywords"], "Maslenički most, Posedarje, Croatia, bridge, rocky valley")
+        self.assertEqual(len(result["candidates"]), 1)
+        self.assertEqual(len(result["object"]["osm"]), 2)
+        original = dict(TEXT, keywords=["bridge", "rocky valley", "Bridge"])
+        lookup = self.lookup({Overpass.key(GPS, "bridge", 500): [bridge()]})
+        deduped = enrich_metadata(original, {}, GPS, lookup, {})
+        self.assertEqual(deduped["after"]["keywords"].lower().split(", ").count("bridge"), 1)
+
+    def test_prefers_english_name_and_keeps_distinct_local_name_in_description(self):
+        tagged = bridge(**{"name:en": "Maslenica Bridge"})
+        metadata = dict(TEXT, title="Maslenički most at dawn",
+                        description="A Croatian valley below Maslenički most.")
+        result = self.evaluate([tagged], metadata=metadata)
+        self.assertEqual(result["after"]["title"], "Maslenica Bridge at dawn")
+        self.assertEqual(result["after"]["description"],
+                         "A Croatian valley below Maslenica Bridge (Maslenički most).")
+        self.assertEqual(result["object"]["map_url"], map_url(result["object"]["gps"]))
+
+    def test_normalizes_an_existing_pair_without_repeating_either_name(self):
+        tagged = bridge(**{"name:en": "Maslenica Bridge"})
+        metadata = dict(TEXT, title="Maslenica Bridge / Maslenički most at dawn",
+                        description="A valley below Maslenički most — Maslenica Bridge.")
+        result = self.evaluate([tagged], metadata=metadata)
+        self.assertEqual(result["after"]["title"], "Maslenica Bridge at dawn")
+        self.assertEqual(result["after"]["description"],
+                         "A valley below Maslenica Bridge (Maslenički most).")
+
+    def test_does_not_make_an_existing_title_exceed_pond5_limit(self):
+        tagged = bridge(**{"name:en": "Maslenica Bridge"})
+        title = "Red Arch Bridge over a Rocky Valley under Overcast Skies at Dawn"
+        result = self.evaluate([tagged], metadata=dict(TEXT, title=title))
+        self.assertEqual(result["after"]["title"], title)
+        self.assertTrue(result["after"]["description"].startswith("At Maslenica Bridge"))
+
+    def test_uses_local_name_when_english_is_unavailable(self):
+        result = self.evaluate([bridge(**{"name:en": " "})])
+        self.assertTrue(result["after"]["title"].startswith("Maslenički most — "))
+        self.assertTrue(result["after"]["description"].startswith("At Maslenički most, "))
+
+    def test_geographic_keywords_are_prioritized_and_aliases_deduplicated(self):
+        tagged = bridge(**{"name:en": "Maslenica Bridge",
+                           "alt_name": "Stari maslenički most; STARI MASLENIČKI MOST; Maslenica Bridge"})
+        words = ["CROATIA", "posedarje", "bridge", *[f"scene {i}" for i in range(29)]]
+        result = self.evaluate([tagged], metadata=dict(TEXT, keywords=words))
+        proposed = result["after"]["keywords"].split(", ")
+        self.assertEqual(proposed[:5], ["Maslenica Bridge", "Maslenički most", "Posedarje",
+                                        "Croatia", "Stari maslenički most"])
+        self.assertEqual(len(proposed), 32)
+        self.assertEqual(len({word.casefold() for word in proposed}), 32)
+        self.assertNotIn("Stari maslenički most", result["after"]["title"])
+
+    def test_alias_is_not_identity_evidence(self):
+        tagged = bridge(colour="blue", **{"alt_name": "Old Crossing"})
+        metadata = dict(TEXT, title="Red Arch Bridge at Old Crossing")
+        self.assertIsNone(self.evaluate([tagged], metadata=metadata)["object"])
+
+    def test_naming_policy_keeps_manually_edited_fields(self):
+        tagged = bridge(**{"name:en": "Maslenica Bridge", "alt_name": "Old Crossing"})
+        review = {"description": "My description of the red bridge.", "keywords": "manual, Bridge"}
+        result = self.evaluate([tagged], review)
+        self.assertEqual(result["after"]["description"], review["description"])
+        self.assertEqual(result["after"]["keywords"], review["keywords"])
+        self.assertTrue(result["after"]["title"].startswith("Maslenica Bridge — "))
+
+    def test_description_uses_primary_name_if_bilingual_form_exceeds_limit(self):
+        tagged = bridge(**{"name:en": "Maslenica Bridge"})
+        description = "A red arch bridge spans a rocky waterway. " + "x" * 280
+        result = self.evaluate([tagged], metadata=dict(TEXT, description=description))
+        proposed = result["after"]["description"]
+        self.assertTrue(proposed.startswith("At Maslenica Bridge, "))
+        self.assertNotIn("Maslenički most", proposed)
+        self.assertLessEqual(len(proposed), 350)
+
+    def test_proximity_and_multiple_plausible_objects_are_insufficient(self):
+        for elements in ([bridge(colour="blue")], [bridge(), bridge(2, "Another bridge")]):
+            result = self.evaluate(elements)
+            self.assertIsNone(result["object"])
+            self.assertEqual(result["before"]["title"], result["after"]["title"])
+            self.assertEqual(result["before"]["description"], result["after"]["description"])
+            self.assertEqual(result["proposal"], "locality-only")
+        self.assertEqual(self.evaluate([])["reason"], "no named match")
+        self.assertEqual(self.evaluate([bridge()], {"status": "rejected"})["reason"], "rejected")
+
+    def test_castle_ruins_select_closer_fortress_over_palace(self):
+        fortress = bridge(name="Stone Fortress", castle_type="fortress")
+        palace = bridge(2, "Old Palace", castle_type="palace", colour="white")
+        palace["lat"] = 44.223
+        other_fortress = bridge(3, "Another Fortress", castle_type="fortress")
+        cache_key = Overpass.key(GPS, "castle", 500)
+        metadata = dict(TEXT, title="Castle Ruins over a Harbor",
+                        description="A coastal castle ruins scene.")
+        lookup = self.lookup({cache_key: [palace, fortress]})
+        result = enrich_metadata(metadata, {}, GPS, lookup, {})
+        self.assertEqual(result["object"]["name"], "Stone Fortress")
+        for alternatives in ([fortress, other_fortress],
+                             [fortress, bridge(4, "Unknown Castle")]):
+            lookup = self.lookup({cache_key: alternatives})
+            self.assertIsNone(enrich_metadata(metadata, {}, GPS, lookup, {})["object"])
+        closer_palace = dict(palace, lat=44.2205)
+        lookup = self.lookup({cache_key: [fortress, closer_palace]})
+        self.assertIsNone(enrich_metadata(metadata, {}, GPS, lookup, {})["object"])
+        lookup = self.lookup({cache_key: [palace, fortress]})
+        unrelated = dict(metadata, title="Coastal Castle", description="Roman bath ruins beside it.")
+        self.assertIsNone(enrich_metadata(unrelated, {}, GPS, lookup, {})["object"])
+
+    def test_river_requires_one_candidate_and_explicit_title_and_description(self):
+        river = {"type": "way", "id": 1, "lat": 44.222, "lon": 15.53,
+                 "tags": {"name": "Example Waterway"}}
+        duplicate = dict(river, id=2)
+        alternative = dict(river, id=3, tags={"name": "Another Waterway"})
+        cache_key = Overpass.key(GPS, "river", 500)
+        metadata = dict(TEXT, title="River Through a Valley", description="A river winds past hills.")
+        lookup = self.lookup({cache_key: [river, duplicate]})
+        self.assertEqual(enrich_metadata(metadata, {}, GPS, lookup, {})["object"]["name"], "Example Waterway")
+        for incomplete in (dict(metadata, title="A Valley from Above"),
+                           dict(metadata, description="Water winds past hills.")):
+            self.assertIsNone(enrich_metadata(incomplete, {}, GPS, lookup, {})["object"])
+        lookup = self.lookup({cache_key: [river, alternative]})
+        self.assertIsNone(enrich_metadata(metadata, {}, GPS, lookup, {})["object"])
+
+    def test_locality_fallback_adds_only_missing_names_to_untouched_keywords(self):
+        lookup = self.lookup({Overpass.key(GPS, "bridge", 500): []})
+        place = {"city": "Lozovac", "region": "lozovac", "country": "Croatia"}
+        full = dict(TEXT, keywords=[f"scene {i}" for i in range(31)] + ["CROATIA"])
+        result = enrich_metadata(full, {}, GPS, lookup, place)
+        words = result["after"]["keywords"].split(", ")
+        self.assertEqual(result["proposal"], "locality-only")
+        self.assertIsNone(result["object"])
+        self.assertEqual(words[:2], ["Lozovac", "CROATIA"])
+        self.assertEqual(len(words), 32)
+        again = enrich_metadata(full, {"keywords": result["after"]["keywords"],
+                                       "geographic_locality_keywords": result["after"]["keywords"]},
+                                GPS, lookup, place)
+        self.assertIsNone(again["proposal"])
+        self.assertEqual(again["after"]["keywords"], result["after"]["keywords"])
+        for manual in ("my hand-edited keywords", ""):
+            reviewed = enrich_metadata(TEXT, {"keywords": manual}, GPS, lookup, place)
+            self.assertEqual(reviewed["after"]["keywords"], manual)
+        self.assertIsNone(enrich_metadata(TEXT, {}, GPS, lookup, {"city": "Unknown"})["proposal"])
+
+    def test_locality_fallback_does_not_prevent_later_named_proposal(self):
+        lookup = self.lookup({Overpass.key(GPS, "bridge", 500): []})
+        place = {"city": "Lozovac", "region": "Lake County", "country": "Croatia"}
+        metadata = dict(TEXT, title="Maslenički most at dawn", description="Rocky terrain at dawn.")
+        local = enrich_metadata(metadata, {}, GPS, lookup, place)["after"]["keywords"]
+        self.assertIn("Lake County", local)
+        lookup = self.lookup({Overpass.key(GPS, "bridge", 500): [bridge()]})
+        reviewed = {"keywords": local, "geographic_locality_keywords": local}
+        named = enrich_metadata(metadata, reviewed, GPS, lookup, place)
+        self.assertEqual(named["proposal"], "named-object")
+        self.assertIn("Maslenički most", named["after"]["keywords"])
+        edited = dict(reviewed, keywords="my hand-edited keywords")
+        self.assertEqual(enrich_metadata(TEXT, edited, GPS, lookup, place)["after"]["keywords"],
+                         edited["keywords"])
+
+    def test_geometry_uses_nearby_segment(self):
+        way = {"geometry": [{"lat": 44.221, "lon": 15.52}, {"lat": 44.221, "lon": 15.54}]}
+        latitude, longitude = nearest_point(GPS, way)
+        self.assertAlmostEqual(latitude, 44.221)
+        self.assertAlmostEqual(longitude, GPS[1])
+
+    def test_cache_distinguishes_empty_result_from_failure(self):
+        lookup = Overpass(self.cache, live=True)
+        with patch("geographic_enrichment.urlopen", side_effect=URLError("timeout")) as request:
+            self.assertIsNone(lookup.search(GPS, "bridge", 500)[0])
+            self.assertIsNone(lookup.search(GPS, "river", 500)[0])
+            request.assert_called_once()
+        self.assertFalse(self.cache.exists())
+        lookup = Overpass(self.cache, live=True)
+        with patch("geographic_enrichment.urlopen") as request:
+            request.return_value.__enter__.return_value.read.return_value = b'{"elements":[]}'
+            self.assertEqual(lookup.search(GPS, "bridge", 500), ([], "live lookup"))
+            request.assert_called_once()
+        self.assertEqual(Overpass(self.cache).search(GPS, "bridge", 500), ([], "cache hit"))
+
+    def test_dry_run_apply_and_rerun_preserve_decisions_and_video(self):
+        root = self.root
+        source = root / "originals/drone.MP4"
+        source.parent.mkdir()
+        source.write_bytes(b"original")
+        folder = root / "metadata/videos/folder"
+        clips = [{"id": clip, "start": 2, "end": 8} for clip in ("approved", "pending", "rejected")]
+        atomic_json(folder / "clip_candidates.json", {"clips": clips, "source": source.name})
+        for clip in clips:
+            atomic_json(folder / "stock_metadata" / (clip["id"] + ".json"), {"metadata": TEXT})
+        reviews_path = folder / "reviews.json"
+        reviews = {"drone_approved.mp4": {"status": "approved", "start": 3, "end": 9,
+                                          "note": "keep", "keywords": "hand,edited"},
+                   "drone_rejected.mp4": {"status": "rejected"}}
+        atomic_json(reviews_path, reviews)
+        export = root / "exports/approved/folder/drone_approved.mp4"
+        export.parent.mkdir(parents=True)
+        export.write_bytes(b"approved video")
+        spec = {"source": str(source), "source_size": len(b"original"),
+                "source_mtime_ns": source.stat().st_mtime_ns, "start": 3, "end": 9}
+        manifest = export.with_name(export.name + ".source.json")
+        atomic_json(manifest, spec)
+        csv_path = export.with_name("approved_metadata.csv")
+        with csv_path.open("w", newline="") as file:
+            csv.writer(file).writerows([["Filename", "Title", "Description", "Keywords"],
+                                        [export.name, TEXT["title"], TEXT["description"], "hand,edited"]])
+        protected = [source, reviews_path, export, manifest, csv_path,
+                     folder / "stock_metadata/approved.json"]
+        original = [path.read_bytes() for path in protected]
+        args = (root, self.lookup({Overpass.key(GPS, "bridge", 500): [bridge()]}),
+                [{"source": source.name, "folder": folder.name}])
+        with patch("geographic_enrichment.source_gps", return_value=GPS):
+            preview = run(*args, {"approved"}, set(), 10)
+            self.assertEqual([row["clip"] for row in preview], ["approved"])
+            self.assertFalse(preview[0]["applied"])
+            self.assertEqual([path.read_bytes() for path in protected], original)
+            first = run(*args, {"approved", "pending"}, set(), 10, root / "backup")
+            second = run(*args, {"approved", "pending"}, set(), 10, root / "backup2")
+            next_page = run(*args, {"approved", "pending"}, set(), 1, offset=1)
+            self.assertEqual([row["clip"] for row in next_page], ["pending"])
+            self.assertEqual(next_page[0]["reason"], "already enriched")
+        self.assertEqual([row["clip"] for row in first], ["approved", "pending"])
+        self.assertTrue(all(row["applied"] for row in first))
+        self.assertTrue(all(row["reason"] == "already enriched" for row in second))
+        self.assertFalse((root / "backup2").exists())
+        saved = json.loads(reviews_path.read_text())
+        self.assertEqual({key: saved["drone_approved.mp4"][key] for key in reviews["drone_approved.mp4"]},
+                         reviews["drone_approved.mp4"])
+        self.assertEqual(saved["drone_rejected.mp4"], reviews["drone_rejected.mp4"])
+        self.assertNotIn("status", saved["drone_pending.mp4"])
+        exported = json.loads(manifest.read_text())
+        self.assertTrue(same_export(exported, spec, root))
+        self.assertEqual(exported["metadata"]["Keywords"], "hand,edited")
+        with csv_path.open(newline="") as file:
+            self.assertEqual(next(csv.DictReader(file))["Keywords"], "hand,edited")
+        self.assertEqual(export.read_bytes(), original[2])
+        self.assertEqual(source.read_bytes(), original[0])
+        self.assertEqual(protected[-1].read_bytes(), original[-1])
+        self.assertEqual((root / "backup" / manifest.relative_to(root)).read_bytes(), original[3])

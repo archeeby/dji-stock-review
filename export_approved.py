@@ -5,7 +5,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
-from candidate_reviews import key_for, get_review, review_status
+from candidate_reviews import atomic_json, key_for, get_review, review_status
 from trim_bounds import valid_trim
 
 ROOT = data_root()
@@ -86,8 +86,11 @@ def export(folder):
             "end": end,
         }
 
+        current = {"Title": title, "Description": description, "Keywords": keywords}
         existing = json.loads(manifest.read_text()) if manifest.exists() else None
         if target.exists() and same_export(existing, spec, ORIGINALS.parent):
+            if existing.get("metadata") != current:
+                atomic_json(manifest, dict(existing, metadata=current))
             print(f"SKIP unchanged: {filename}", flush=True)
         else:
             if target.exists() and existing is None:
@@ -113,21 +116,14 @@ def export(folder):
                     str(temporary)
                 ], check=True, capture_output=True)
                 temporary.replace(target)
-                tmp_manifest = manifest.with_suffix(manifest.suffix + ".tmp")
-                tmp_manifest.write_text(json.dumps(spec, indent=2))
-                tmp_manifest.replace(manifest)
+                atomic_json(manifest, dict(spec, metadata=current))
             finally:
                 temporary.unlink(missing_ok=True)
             print(f"EXPORTED: {filename}", flush=True)
 
         report_progress(clip_id)
 
-        rows.append({
-            "Filename": filename,
-            "Title": title,
-            "Description": description,
-            "Keywords": keywords,
-        })
+        rows.append({"Filename": filename, **current})
 
     csv_file = output / "approved_metadata.csv"
     temporary_csv = output / "approved_metadata.csv.tmp"

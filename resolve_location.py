@@ -58,19 +58,38 @@ def get_gps(video):
             ["exiftool", "-j", "-n", "-GPSLatitude", "-GPSLongitude", str(video)],
             capture_output=True, text=True, check=True,
         )
-        data = json.loads(result.stdout)[0]
+        rows = json.loads(result.stdout)
+        if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
+            return None
+        data = rows[0]
         coords = (data.get("GPSLatitude"), data.get("GPSLongitude"))
     lat, lon = coords
-    if (not isinstance(lat, (int, float)) or isinstance(lat, bool) or
-            not isinstance(lon, (int, float)) or isinstance(lon, bool)):
-        return None
-    if not (-90 <= lat <= 90 and -180 <= lon <= 180):
-        return None
-    return lat, lon
+    return (lat, lon) if valid_gps(lat, lon) else None
+
+
+def valid_gps(lat, lon) -> bool:
+    return (
+        type(lat) in (int, float) and type(lon) in (int, float)
+        and -90 <= lat <= 90 and -180 <= lon <= 180
+        and (lat, lon) != (0, 0)
+    )
 
 
 def _key(lat, lon):
     return f"{lat:.4f},{lon:.4f}"
+
+
+def cached_location(root: Path, gps: tuple | None) -> tuple[dict, str | None]:
+    """Get usable structured locality and a prompt label without network I/O."""
+    if gps is None:
+        return {}, None
+    key = _key(*gps)
+    details = _load(root / "metadata" / "location_details_cache.json").get(key)
+    details = details if isinstance(details, dict) else {}
+    label = details.get("location")
+    if not isinstance(label, str) or not label.strip():
+        label = _load(root / "metadata" / "location_cache.json").get(key)
+    return details, label.strip() if isinstance(label, str) and label.strip() else None
 
 
 def _fetch(lat, lon):

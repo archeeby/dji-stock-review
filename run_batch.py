@@ -15,6 +15,7 @@ LOG = ROOT / "metadata" / "batch_results.json"
 parser = argparse.ArgumentParser()
 parser.add_argument("--location", default=None)
 parser.add_argument("--dry-run", action="store_true")
+parser.add_argument("--geo-live", action="store_true", help="Allow up to four live Overpass requests for the whole batch.")
 parser.add_argument("--limit", type=int, default=0)
 args = parser.parse_args()
 
@@ -160,6 +161,11 @@ processed_times = []
 completed = 0
 failed = 0
 
+if args.geo_live:
+    from run_pipeline import open_geo_lookup, process_video
+
+    geo_lookup = open_geo_lookup(ROOT, live=True)
+
 for index, video in enumerate(videos, 1):
     print(f"\n[{index}/{total}] {video.name}", flush=True)
 
@@ -181,12 +187,24 @@ for index, video in enumerate(videos, 1):
     started = datetime.now()
     start_clock = time.monotonic()
 
-    result = subprocess.run(command)
+    if args.geo_live:
+        # Keep one provider instance and budget across all videos in this batch.
+        try:
+            process_video(video, ROOT, args.location, geo_lookup)
+            return_code = 0
+        except subprocess.CalledProcessError as error:
+            print(f"Pipeline failed: {error}", flush=True)
+            return_code = error.returncode
+        except Exception as error:
+            print(f"Pipeline failed: {error}", flush=True)
+            return_code = 1
+    else:
+        return_code = subprocess.run(command).returncode
 
     elapsed = time.monotonic() - start_clock
     processed_times.append(elapsed)
 
-    status = "success" if result.returncode == 0 else "failed"
+    status = "success" if return_code == 0 else "failed"
 
     if status == "success" and is_complete(video):
         completed += 1
@@ -200,7 +218,7 @@ for index, video in enumerate(videos, 1):
         "started": started.isoformat(timespec="seconds"),
         "finished": datetime.now().isoformat(timespec="seconds"),
         "duration_seconds": round(elapsed, 1),
-        "return_code": result.returncode
+        "return_code": return_code
     }
 
     temporary = LOG.with_suffix(".json.tmp")
