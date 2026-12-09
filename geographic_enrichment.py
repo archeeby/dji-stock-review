@@ -360,11 +360,13 @@ class Overpass:
                 data = json.load(response)
             if not isinstance(data, dict) or data.get("remark") or not isinstance(data.get("elements"), list):
                 raise ValueError("Incomplete Overpass response")
+            updated = dict(self.entries)
+            updated[key] = data["elements"]
+            atomic_json(self.path, updated)
         except (URLError, OSError, ValueError) as error:
             self.blocked = True
             return None, f"Overpass failure: {error}"
-        self.entries[key] = data["elements"]
-        atomic_json(self.path, self.entries)
+        self.entries = updated
         return self.entries[key], "live lookup"
 
 
@@ -414,6 +416,20 @@ def enrich_metadata(generated: dict, review: dict, gps, lookup, locality: dict) 
     after = _propose(generated, review, found, locality)
     return dict(result, after=after, object=found, proposal="named-object",
                 reason="supported" if after != before else "supported; metadata unchanged")
+
+
+def review_with_enrichment(review: dict, outcome: dict, origin: str) -> dict:
+    """Store an enrichment as review overrides without changing its decision."""
+    updated = dict(review, geographic_origin=origin)
+    if outcome["object"]:
+        updated["geographic_object"] = outcome["object"]
+        updated.pop("geographic_locality_keywords", None)
+    else:
+        updated["geographic_locality_keywords"] = outcome["after"]["keywords"]
+    for field in FIELDS:
+        if outcome["after"][field] != outcome["before"][field]:
+            updated[field] = outcome["after"][field]
+    return updated
 
 
 def _sync_export(root: Path, folder: Path, source: Path, clip: dict, review: dict,
@@ -544,14 +560,7 @@ def run(root: Path, lookup: Overpass, videos: list, statuses: set, wanted: set,
             if get_review(reviews, source_name, clip_id) != review:
                 row.update(reason="review changed during enrichment")
                 continue
-            updated = dict(review)
-            if outcome["object"]:
-                updated["geographic_object"] = outcome["object"]
-                updated.pop("geographic_locality_keywords", None)
-            else:
-                updated["geographic_locality_keywords"] = after["keywords"]
-            updated.update({field: after[field] for field in FIELDS if after[field] != outcome["before"][field]})
-            reviews[key_for(source_name, clip_id)] = updated
+            reviews[key_for(source_name, clip_id)] = review_with_enrichment(review, outcome, "cli")
             # Review is the commit marker. If interrupted earlier, a repeat run
             # computes the same proposal and can finish the export synchronization.
             _write_updates(root, backup, [*export_updates, (path, reviews)])

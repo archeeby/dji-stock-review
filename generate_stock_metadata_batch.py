@@ -15,6 +15,7 @@ parser.add_argument("candidates", type=Path)
 parser.add_argument("analysis_dir", type=Path)
 parser.add_argument("output_dir", type=Path)
 parser.add_argument("--location", required=True)
+parser.add_argument("--keep-existing-location", action="store_true")
 args = parser.parse_args()
 
 SOURCE = args.analysis_dir
@@ -138,7 +139,7 @@ def process(clip):
             metadata = saved["metadata"]
             if (
                 saved["clip"] == clip
-                and saved.get("location") == LOCATION_TEXT
+                and (args.keep_existing_location or saved.get("location") == LOCATION_TEXT)
                 and metadata["title"]
                 and metadata["description"]
                 and len(metadata["keywords"]) >= 15

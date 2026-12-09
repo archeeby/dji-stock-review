@@ -13,7 +13,8 @@ originals/*.MP4
        ├─ analyze_composition_batch.py → composition_analysis.json
        ├─ detect_scenes_v4_batch.py → clip_candidates.json
        ├─ analyze_auto_single_frame_batch.py → ai/<clip_id>.json
-       └─ generate_stock_metadata_batch.py → stock_metadata/<clip_id>.json
+       ├─ generate_stock_metadata_batch.py → stock_metadata/<clip_id>.json
+       └─ geographic enrichment for new candidates → pending review overrides
                 ↓
          review_app.py (manual approve/reject, trim, metadata)
                 ↓
@@ -35,7 +36,7 @@ Both currently use `http://localhost:11434/api/chat` hardcoded. The vision model
 
 ## Location and data integrity
 
-`resolve_location.py` extracts GPS via ExifTool or cached source enrichment and queries the public OpenStreetMap Nominatim reverse-geocoding endpoint. A missing location becomes `Unknown`; the metadata prompt forbids invented geographic names when location is unknown. Network access is required for uncached reverse geocoding, and service usage policies must be respected.
+`resolve_location.py` extracts GPS via ExifTool or cached source enrichment and queries the public OpenStreetMap Nominatim reverse-geocoding endpoint. A missing location becomes `Unknown`; the metadata prompt forbids invented geographic names when location is unknown. The normal pipeline reads the locality and Overpass caches for newly generated candidates. It can opt in to bounded live Overpass requests with `--geo-live`. Standalone uncached Nominatim reverse geocoding still requires network access. [Geographic enrichment workflow](geographic-enrichment.md)
 
 `metadata_enrichment.py` uses ExifTool to read DJI embedded telemetry and caches results. Review and export code must never delete or modify source videos or source AI analyses.
 

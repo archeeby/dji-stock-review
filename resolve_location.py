@@ -79,6 +79,19 @@ def _key(lat, lon):
     return f"{lat:.4f},{lon:.4f}"
 
 
+def cached_location(root: Path, gps: tuple | None) -> tuple[dict, str | None]:
+    """Get usable structured locality and a prompt label without network I/O."""
+    if gps is None:
+        return {}, None
+    key = _key(*gps)
+    details = _load(root / "metadata" / "location_details_cache.json").get(key)
+    details = details if isinstance(details, dict) else {}
+    label = details.get("location")
+    if not isinstance(label, str) or not label.strip():
+        label = _load(root / "metadata" / "location_cache.json").get(key)
+    return details, label.strip() if isinstance(label, str) and label.strip() else None
+
+
 def _fetch(lat, lon):
     query = urlencode({"lat": lat, "lon": lon, "format": "jsonv2",
                        "addressdetails": 1, "zoom": 16, "accept-language": "en"})

@@ -351,6 +351,8 @@ def collect(status):
     geography = {"geographic_object": geographic_object} if object_link else {}
     if saved.get("geographic_locality_keywords") == keywords.strip():
         geography["geographic_locality_keywords"] = keywords.strip()
+    if geography and "geographic_origin" in saved:
+        geography["geographic_origin"] = saved["geographic_origin"]
     return {**geography, "status": status, "start": start, "end": end, "title": title.strip(),
             "description": description.strip(), "keywords": keywords.strip(), "note": note.strip()}
 
