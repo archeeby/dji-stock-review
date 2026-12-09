@@ -263,13 +263,19 @@ def _editable_keywords(generated: dict, review: dict) -> bool:
 
 
 def _with_geographic_keywords(current: str | list, geographic: list) -> str | list:
-    """Append verified terms without consuming capacity held by existing keywords."""
+    """Keep the first spelling of each existing term and append within capacity."""
     words = keywords(current)
-    remaining = ENRICHED_KEYWORD_LIMIT - len(words)
-    if not words or remaining <= 0:
+    if not words:
         return current
 
-    seen = {word.casefold() for word in words}
+    unique = {}
+    for word in words:
+        unique.setdefault(word.casefold(), word)
+    duplicates = len(unique) != len(words)
+    remaining = ENRICHED_KEYWORD_LIMIT - len(unique)
+    if remaining <= 0:
+        return ", ".join(unique.values()) if duplicates else current
+
     additions = []
     for term in geographic:
         if not isinstance(term, str):
@@ -277,11 +283,13 @@ def _with_geographic_keywords(current: str | list, geographic: list) -> str | li
         term = term.strip()
         key = term.casefold()
         if (0 < len(term) <= 35 and len(term.split()) <= 4 and "," not in term and ":" not in term
-                and key not in {"unknown", "n/a", "none"} and key not in seen):
+                and key not in {"unknown", "n/a", "none"} and key not in unique):
             additions.append(term)
-            seen.add(key)
+            unique[key] = term
             if len(additions) == remaining:
                 break
+    if duplicates:
+        return ", ".join(unique.values())
     if not additions:
         return current
     prefix = current if isinstance(current, str) else ", ".join(words)

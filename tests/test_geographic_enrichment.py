@@ -69,10 +69,11 @@ class GeographicEnrichmentTests(unittest.TestCase):
         self.assertEqual(result["after"]["keywords"], "Croatia, bridge, rocky valley, Maslenički most, Posedarje")
         self.assertEqual(len(result["candidates"]), 1)
         self.assertEqual(len(result["object"]["osm"]), 2)
-        original = dict(TEXT, keywords=["bridge", "rocky valley", "Bridge"])
+        original = dict(TEXT, keywords=["Bridge", "rocky valley", " bridge ", "most", "overpass"])
         lookup = self.lookup({Overpass.key(GPS, "bridge", 500): [bridge()]})
-        preserved = enrich_metadata(original, {}, GPS, lookup, {})
-        self.assertEqual(preserved["after"]["keywords"], "bridge, rocky valley, Bridge, Maslenički most")
+        merged = enrich_metadata(original, {}, GPS, lookup, {})
+        self.assertEqual(merged["after"]["keywords"],
+                         "Bridge, rocky valley, most, overpass, Maslenički most")
 
     def test_prefers_english_name_and_keeps_distinct_local_name_in_description(self):
         tagged = bridge(**{"name:en": "Maslenica Bridge"})
@@ -134,6 +135,34 @@ class GeographicEnrichmentTests(unittest.TestCase):
                 self.assertEqual(locality["after"]["keywords"], words)
                 self.assertIsNone(locality["proposal"])
 
+    def test_deduplication_frees_the_last_slot_for_primary_name(self):
+        tagged = bridge(**{"name:en": "Maslenica Bridge", "alt_name": "Old Crossing"})
+        unique = [f"scene {i}" for i in range(46)] + ["Aerial View", "drone footage"]
+        words = [*unique, " aerial view "]
+        result = self.evaluate([tagged], metadata=dict(TEXT, keywords=words))
+        self.assertEqual(result["after"]["keywords"].split(", "), [*unique, "Maslenica Bridge"])
+
+    def test_over_limit_deduplication_keeps_all_unique_existing_terms(self):
+        words = [f"scene {i}" for i in range(49)] + ["Aerial View", "drone footage"]
+        metadata = dict(TEXT, keywords=[*words, " aerial view ", "DRONE FOOTAGE"])
+        for elements in ([bridge()], []):
+            result = self.evaluate(elements, metadata=metadata)
+            self.assertEqual(result["after"]["keywords"].split(", "), words)
+
+    def test_locality_deduplication_is_idempotent_without_new_geography(self):
+        lookup = self.lookup({Overpass.key(GPS, "bridge", 500): []})
+        place = {"city": "Šibenik", "country": "Croatia"}
+        original = "Šibenik, Croatia, aerial view,  CROATIA  , Sibenik, AERIAL VIEW"
+        metadata = dict(TEXT, keywords=original)
+        result = enrich_metadata(metadata, {}, GPS, lookup, place)
+        expected = "Šibenik, Croatia, aerial view, Sibenik"
+        self.assertEqual(result["proposal"], "locality-only")
+        self.assertEqual(result["after"]["keywords"], expected)
+        review = {"keywords": expected, "geographic_locality_keywords": expected}
+        again = enrich_metadata(metadata, review, GPS, lookup, place)
+        self.assertIsNone(again["proposal"])
+        self.assertEqual(again["after"]["keywords"], expected)
+
     def test_local_alias_and_locality_order_with_available_capacity(self):
         tagged = bridge(**{"name:en": "Maslenica Bridge", "alt_name": "Old Crossing"})
         proposed = self.evaluate([tagged])["after"]["keywords"].split(", ")
@@ -147,7 +176,7 @@ class GeographicEnrichmentTests(unittest.TestCase):
 
     def test_naming_policy_keeps_manually_edited_fields(self):
         tagged = bridge(**{"name:en": "Maslenica Bridge", "alt_name": "Old Crossing"})
-        review = {"description": "My description of the red bridge.", "keywords": "manual, Bridge"}
+        review = {"description": "My description of the red bridge.", "keywords": "manual, Bridge, bridge"}
         result = self.evaluate([tagged], review)
         self.assertEqual(result["after"]["description"], review["description"])
         self.assertEqual(result["after"]["keywords"], review["keywords"])
