@@ -37,9 +37,10 @@ class GeographicEnrichmentTests(unittest.TestCase):
         self.cache.write_text(json.dumps(entries))
         return Overpass(self.cache)
 
-    def evaluate(self, elements, review=None):
+    def evaluate(self, elements, review=None, metadata=TEXT):
         lookup = self.lookup({Overpass.key(GPS, "bridge", 500): elements})
-        return enrich_metadata(TEXT, review or {}, GPS, lookup, {"city": "Posedarje"})
+        return enrich_metadata(metadata, review or {}, GPS, lookup,
+                               {"city": "Posedarje", "country": "Croatia"})
 
     def test_valid_gps_and_maps(self):
         for invalid in [(0, 0), (False, 1), (float("nan"), 1), (50, 181), (None, 1)]:
@@ -65,13 +66,78 @@ class GeographicEnrichmentTests(unittest.TestCase):
         result = self.evaluate([bridge(), bridge(), bridge(2)], {"title": "My red arch bridge"})
         self.assertEqual(result["after"]["title"], "My red arch bridge")
         self.assertIn("Maslenički most", result["after"]["description"])
-        self.assertEqual(result["after"]["keywords"], "Croatia, bridge, rocky valley, Maslenički most")
+        self.assertEqual(result["after"]["keywords"], "Maslenički most, Posedarje, Croatia, bridge, rocky valley")
         self.assertEqual(len(result["candidates"]), 1)
         self.assertEqual(len(result["object"]["osm"]), 2)
         original = dict(TEXT, keywords=["bridge", "rocky valley", "Bridge"])
         lookup = self.lookup({Overpass.key(GPS, "bridge", 500): [bridge()]})
         deduped = enrich_metadata(original, {}, GPS, lookup, {})
         self.assertEqual(deduped["after"]["keywords"].lower().split(", ").count("bridge"), 1)
+
+    def test_prefers_english_name_and_keeps_distinct_local_name_in_description(self):
+        tagged = bridge(**{"name:en": "Maslenica Bridge"})
+        metadata = dict(TEXT, title="Maslenički most at dawn",
+                        description="A Croatian valley below Maslenički most.")
+        result = self.evaluate([tagged], metadata=metadata)
+        self.assertEqual(result["after"]["title"], "Maslenica Bridge at dawn")
+        self.assertEqual(result["after"]["description"],
+                         "A Croatian valley below Maslenica Bridge (Maslenički most).")
+        self.assertEqual(result["object"]["map_url"], map_url(result["object"]["gps"]))
+
+    def test_normalizes_an_existing_pair_without_repeating_either_name(self):
+        tagged = bridge(**{"name:en": "Maslenica Bridge"})
+        metadata = dict(TEXT, title="Maslenica Bridge / Maslenički most at dawn",
+                        description="A valley below Maslenički most — Maslenica Bridge.")
+        result = self.evaluate([tagged], metadata=metadata)
+        self.assertEqual(result["after"]["title"], "Maslenica Bridge at dawn")
+        self.assertEqual(result["after"]["description"],
+                         "A valley below Maslenica Bridge (Maslenički most).")
+
+    def test_does_not_make_an_existing_title_exceed_pond5_limit(self):
+        tagged = bridge(**{"name:en": "Maslenica Bridge"})
+        title = "Red Arch Bridge over a Rocky Valley under Overcast Skies at Dawn"
+        result = self.evaluate([tagged], metadata=dict(TEXT, title=title))
+        self.assertEqual(result["after"]["title"], title)
+        self.assertTrue(result["after"]["description"].startswith("At Maslenica Bridge"))
+
+    def test_uses_local_name_when_english_is_unavailable(self):
+        result = self.evaluate([bridge(**{"name:en": " "})])
+        self.assertTrue(result["after"]["title"].startswith("Maslenički most — "))
+        self.assertTrue(result["after"]["description"].startswith("At Maslenički most, "))
+
+    def test_geographic_keywords_are_prioritized_and_aliases_deduplicated(self):
+        tagged = bridge(**{"name:en": "Maslenica Bridge",
+                           "alt_name": "Stari maslenički most; STARI MASLENIČKI MOST; Maslenica Bridge"})
+        words = ["CROATIA", "posedarje", "bridge", *[f"scene {i}" for i in range(29)]]
+        result = self.evaluate([tagged], metadata=dict(TEXT, keywords=words))
+        proposed = result["after"]["keywords"].split(", ")
+        self.assertEqual(proposed[:5], ["Maslenica Bridge", "Maslenički most", "Posedarje",
+                                        "Croatia", "Stari maslenički most"])
+        self.assertEqual(len(proposed), 32)
+        self.assertEqual(len({word.casefold() for word in proposed}), 32)
+        self.assertNotIn("Stari maslenički most", result["after"]["title"])
+
+    def test_alias_is_not_identity_evidence(self):
+        tagged = bridge(colour="blue", **{"alt_name": "Old Crossing"})
+        metadata = dict(TEXT, title="Red Arch Bridge at Old Crossing")
+        self.assertIsNone(self.evaluate([tagged], metadata=metadata)["object"])
+
+    def test_naming_policy_keeps_manually_edited_fields(self):
+        tagged = bridge(**{"name:en": "Maslenica Bridge", "alt_name": "Old Crossing"})
+        review = {"description": "My description of the red bridge.", "keywords": "manual, Bridge"}
+        result = self.evaluate([tagged], review)
+        self.assertEqual(result["after"]["description"], review["description"])
+        self.assertEqual(result["after"]["keywords"], review["keywords"])
+        self.assertTrue(result["after"]["title"].startswith("Maslenica Bridge — "))
+
+    def test_description_uses_primary_name_if_bilingual_form_exceeds_limit(self):
+        tagged = bridge(**{"name:en": "Maslenica Bridge"})
+        description = "A red arch bridge spans a rocky waterway. " + "x" * 280
+        result = self.evaluate([tagged], metadata=dict(TEXT, description=description))
+        proposed = result["after"]["description"]
+        self.assertTrue(proposed.startswith("At Maslenica Bridge, "))
+        self.assertNotIn("Maslenički most", proposed)
+        self.assertLessEqual(len(proposed), 350)
 
     def test_proximity_and_multiple_plausible_objects_are_insufficient(self):
         for elements in ([bridge(colour="blue")], [bridge(), bridge(2, "Another bridge")]):

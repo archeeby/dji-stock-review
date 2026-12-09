@@ -14,6 +14,12 @@ For a deliberate limited lookup, add `--live --cache /tmp/stock-geo-lookups.json
 
 The 500 m search expands to 1 km only for an unresolved beach with swimming or shallow-water context after a valid empty result. The feature treats a named hit as a candidate. It needs the name already corroborated in scene text, distinctive matching bridge tags, or an explicit beach foreground with a unique very close mapped beach. Generic cityscapes, distant skylines, and unresolved river and landmark names keep their current metadata. The locality cache remains the fallback context in the report. Generated metadata is the field-by-field baseline for recognizing untouched review values. A saved value differing from that baseline is preserved. The report is still worth checking against the footage before applying.
 
+## Stock naming policy
+
+The CLI uses one policy for the shared stock metadata that feeds all platform exports. Once the object is supported, the title uses its OSM `name:en` if available and otherwise uses its original name. The description includes the preferred name followed by the distinct local name in parentheses when it fits. The formatter uses the names as recorded and leaves text intact if the result cannot fit the field. Proposed titles stay within Pond5’s 80-character limit. Adobe’s existing export formatter still applies its 70-character limit.
+
+Keywords prioritize the preferred and local names, the cached city and country, and distinct OSM `alt_name` aliases before scene terms. Matching ignores case and retains diacritics in the output. At the existing limit, geographic terms take priority over the last scene terms. Aliases contribute search terms only after a match has been supported by other evidence. Saved manual edits take precedence in each field. Map links still use coordinates.
+
 ## Apply and recover
 
 Close Review and any standalone export processes before applying so open widgets cannot save stale data. Inspect the dry-run, then reuse the same selection and cache:

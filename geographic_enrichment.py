@@ -141,8 +141,12 @@ def nearest_point(gps, element: dict) -> tuple | None:
     return min(choices, key=lambda point: _distance(gps, point), default=None)
 
 
+def _name_pattern(phrase: str) -> str:
+    return rf"(?<!\w){re.escape(phrase)}(?!\w)"
+
+
 def _contains(text: str, phrase: str) -> bool:
-    return bool(phrase and re.search(rf"(?<!\w){re.escape(phrase)}(?!\w)", text, re.I))
+    return bool(phrase and re.search(_name_pattern(phrase), text, re.I))
 
 
 def _named_objects(elements: list, kind: str, gps, radius: int) -> list:
@@ -185,8 +189,7 @@ def _supported(objects: list, kind: str, metadata: dict, locality: dict) -> dict
                    ("location", "city", "region", "country")}
     named = [obj for obj in objects if any(
         name.casefold() not in place_names and _contains(title + " " + description, name)
-        for name in (obj["name"], obj["tags"].get("name:en", ""),
-                     *obj["tags"].get("alt_name", "").split(";")))]
+        for name in (obj["name"], obj["tags"].get("name:en", "").strip()))]
     if named:
         return named[0] if len(named) == 1 else None
 
@@ -207,33 +210,59 @@ def _supported(objects: list, kind: str, metadata: dict, locality: dict) -> dict
     return None
 
 
-def _propose(generated: dict, review: dict, name: str) -> dict:
+def _named_field(original: str, primary: str, local: str, field: str,
+                 include_local: bool = True) -> str:
+    distinct = primary.casefold() != local.casefold()
+    combined = f"{primary} ({local})" if distinct else primary
+    name = combined if field == "description" and include_local else primary
+    if distinct:
+        for first, second in ((primary, local), (local, primary)):
+            head, tail = re.escape(first), re.escape(second)
+            pair = rf"(?<!\w){head}(?:\s*\(\s*{tail}\s*\)|\s*[/–—]\s*{tail}(?!\w))"
+            if re.search(pair, original, re.I):
+                return re.sub(pair, lambda _: name, original, count=1, flags=re.I)
+    for existing in sorted((primary, local), key=len, reverse=True):
+        if _contains(original, existing):
+            return re.sub(_name_pattern(existing), lambda _: name, original, count=1, flags=re.I)
+    if field == "title":
+        return f"{name} — {original}"
+    if original.split()[0].casefold() in {"a", "an", "the", "people", "panoramic",
+                                          "aerial", "sunny", "boats", "green"}:
+        original = original[0].lower() + original[1:]
+    return f"At {name}, {original}"
+
+
+def _propose(generated: dict, review: dict, obj: dict, locality: dict) -> dict:
     before = effective_metadata(generated, review)
     after = before.copy()
-    for field, limit in (("title", 100), ("description", 350)):
+    local = obj["name"]
+    primary = obj["tags"].get("name:en", "").strip() or local
+    # Pond5 rejects titles above 80 characters. Leave longer existing titles alone.
+    for field, limit in (("title", 80), ("description", 350)):
         original = before[field]
-        if not isinstance(original, str) or not original.strip() or _contains(original, name):
+        if not isinstance(original, str) or not original.strip() or original != generated.get(field):
             continue
-        if original != generated.get(field):
-            continue
-        if field == "title":
-            proposal = f"{name} — {original.strip()}"
-        else:
-            proposal = (f"At {name}, {original[0].lower()}{original[1:]}"
-                        if original.split()[0].casefold() in {"a", "an", "the", "people", "panoramic",
-                                                               "aerial", "sunny", "boats", "green"}
-                        else original)
+        proposal = _named_field(original.strip(), primary, local, field)
+        if field == "description" and len(proposal) > limit:
+            proposal = _named_field(original.strip(), primary, local, field, include_local=False)
         if len(proposal) <= limit:
             after[field] = proposal
+
     words = keywords(before["keywords"])
-    if (words and words == keywords(generated.get("keywords", []))
-            and not any(word.casefold() == name.casefold() for word in words)
-            and len(name) <= 35 and len(name.split()) <= 4 and "," not in name
-            and ":" not in name):
-        distinct = list({word.casefold(): word for word in words}.values())
-        # Never drop an existing distinct keyword to make room.
-        if len(distinct) < 32:
-            after["keywords"] = ", ".join([*distinct, name])
+    if words and words == keywords(generated.get("keywords", [])):
+        aliases = obj["tags"].get("alt_name", "").split(";")
+        geographic = [primary, local, locality.get("city"), locality.get("country"), *aliases]
+        terms = {}
+        for term in geographic:
+            if not isinstance(term, str):
+                continue
+            term = term.strip()
+            if 0 < len(term) <= 35 and len(term.split()) <= 4 and "," not in term and ":" not in term:
+                terms.setdefault(term.casefold(), term)
+        if terms:
+            for word in words:
+                terms.setdefault(word.casefold(), word)
+            after["keywords"] = ", ".join(list(terms.values())[:32])
     return after
 
 
@@ -324,7 +353,7 @@ def enrich_metadata(generated: dict, review: dict, gps, lookup, locality: dict) 
     if found is None:
         return dict(result, reason="ambiguous or insufficient corroboration" if objects else "no named match")
     found = dict(found, subject=kind)
-    after = _propose(generated, review, found["name"])
+    after = _propose(generated, review, found, locality)
     return dict(result, after=after, object=found,
                 reason="supported" if after != before else "supported; metadata unchanged")
 
