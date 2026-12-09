@@ -1,0 +1,521 @@
+"""Conservative, opt-in geographic enrichment for existing stock candidates."""
+
+import argparse
+import csv
+import json
+import re
+import shutil
+import subprocess
+import sys
+import time
+from collections import defaultdict
+from datetime import datetime
+from itertools import islice
+from pathlib import Path
+from urllib.error import URLError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+
+from candidate_reviews import atomic_json, get_review, key_for, review_lock, review_status
+from library_stats import get_library_stats, load_json
+from resolve_location import _key, get_gps, valid_gps
+from workspace_paths import data_root, same_export
+
+ENDPOINT = "https://ovp.dresel.systems/api/interpreter"
+USER_AGENT = "DroneStockLocal/1.1 (+https://github.com/archeeby/dji-stock-review)"
+MAX_REQUESTS = 4
+FIELDS = ("title", "description", "keywords")
+SUBJECTS = {
+    "beach": (r"beach(?:es)?", ('["natural"="beach"]["name"]',)),
+    "bridge": (r"bridges?", ('["man_made"="bridge"]["name"]',
+                             '["bridge"]["bridge"!="no"]["bridge:name"]',
+                             '["bridge"]["bridge"!="no"]["name"]')),
+    "river": (r"rivers?", ('["waterway"="river"]["name"]',)),
+    "lake": (r"lakes?", ('["natural"="water"]["water"="lake"]["name"]',)),
+    "island": (r"islands?", ('["place"="island"]["name"]',)),
+    "mountain": (r"mountains?|peaks?", ('["natural"="peak"]["name"]',)),
+    "castle": (r"castles?|fortresses?|forts?|fortifications?", ('["historic"="castle"]["name"]',)),
+    "church": (r"church(?:es)?|cathedrals?|chapels?", ('["building"~"^(church|cathedral|chapel)$"]["name"]',
+               '["amenity"="place_of_worship"]["religion"="christian"]["name"]')),
+    "harbor": (r"harbou?rs?|marinas?", ('["leisure"="marina"]["name"]',
+                                       '["harbour"="yes"]["name"]')),
+}
+LANDMARKS = {"bridge", "castle", "church"}
+GENERIC = re.compile(r"\b(city(?:scape)?|urban|town(?:scape)?)\b", re.I)
+
+
+def keywords(value: str | list) -> list[str]:
+    parts = value.split(",") if isinstance(value, str) else value
+    if not isinstance(parts, list):
+        return []
+    return [word.strip() for word in parts if isinstance(word, str) and word.strip()]
+
+
+def effective_metadata(generated: dict, review: dict) -> dict:
+    return {field: review.get(field, generated.get(field, "")) for field in FIELDS}
+
+
+def map_url(gps) -> str | None:
+    if isinstance(gps, (list, tuple)) and len(gps) == 2 and valid_gps(*gps):
+        return f"https://www.google.com/maps/search/?api=1&query={gps[0]},{gps[1]}"
+    return None
+
+
+def source_gps(source: Path) -> tuple | None:
+    try:
+        return get_gps(source)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def subject(metadata: dict) -> str | None:
+    title, description = (str(metadata[field]) for field in FIELDS[:2])
+    background = r"\b(?:distant|background)\s+(?:mountain(?:s| ranges?)?|peaks?)\b"
+    title = re.sub(background, "", title, flags=re.I)
+    description = re.sub(background, "", description, flags=re.I)
+
+    def matches(text):
+        return {kind for kind, (pattern, _) in SUBJECTS.items()
+                if re.search(rf"\b(?:{pattern})\b", text, re.I)}
+
+    primary = matches(title)
+    secondary = matches(description)
+    if GENERIC.search(title):
+        primary &= LANDMARKS
+        secondary &= LANDMARKS
+    if primary & LANDMARKS:
+        primary &= LANDMARKS
+    if primary == {"mountain", "river"} and re.search(r"\bmountain(?:ous)? valley\b", title, re.I):
+        primary = {"river"}
+    if len(primary) == 1:
+        return next(iter(primary))
+    if primary:
+        corroborated = primary & secondary
+        return next(iter(corroborated)) if len(corroborated) == 1 else None
+    if len(secondary) == 1:
+        return next(iter(secondary))
+    if secondary or GENERIC.search(title):
+        return None
+    last = matches(" ".join(keywords(metadata["keywords"])))
+    return next(iter(last)) if len(last) == 1 else None
+
+
+def _distance(gps, point) -> float:
+    from math import cos, hypot, radians
+    lat, lon = gps
+    return 111195 * hypot(lat - point[0], (lon - point[1]) * cos(radians(lat)))
+
+
+def _geometry(element: dict):
+    if "lat" in element and "lon" in element:
+        yield [element]
+    if element.get("geometry"):
+        yield element["geometry"]
+    for member in element.get("members", []):
+        yield from _geometry(member)
+
+
+def nearest_point(gps, element: dict) -> tuple | None:
+    """Return a point on the feature rather than a river's remote center."""
+    from math import cos, radians
+
+    lat, lon = gps
+    scale = cos(radians(lat))
+    choices = []
+    for line in _geometry(element):
+        previous = None
+        for node in line:
+            if not isinstance(node, dict) or not valid_gps(node.get("lat"), node.get("lon")):
+                previous = None
+                continue
+            y, x = node["lat"] - lat, (node["lon"] - lon) * scale
+            choices.append((node["lat"], node["lon"]))
+            if previous is not None and scale:
+                py, px = previous
+                dy, dx = y - py, x - px
+                length = dx * dx + dy * dy
+                if length:
+                    fraction = max(0, min(1, -(px * dx + py * dy) / length))
+                    choices.append((lat + py + fraction * dy, lon + (px + fraction * dx) / scale))
+            previous = (y, x)
+    return min(choices, key=lambda point: _distance(gps, point), default=None)
+
+
+def _contains(text: str, phrase: str) -> bool:
+    return bool(phrase and re.search(rf"(?<!\w){re.escape(phrase)}(?!\w)", text, re.I))
+
+
+def _named_objects(elements: list, kind: str, gps, radius: int) -> list:
+    """Group adjacent representations of one name and retain a map pin."""
+    groups = []
+    seen = set()
+    for element in elements:
+        tags = element.get("tags", {})
+        name = (tags.get("bridge:name") if kind == "bridge" else None) or tags.get("name")
+        item_id = (element.get("type"), element.get("id"))
+        if not isinstance(name, str) or not name.strip() or item_id in seen:
+            continue
+        seen.add(item_id)
+        point = nearest_point(gps, element)
+        if point is None:
+            continue
+        distance = _distance(gps, point)
+        name = name.strip()
+        if distance > radius:
+            continue
+        group = next((g for g in groups if g["name"].casefold() == name.casefold()
+                      and _distance(g["gps"], point) <= 150), None)
+        tags = {key: tags[key] for key in ("bridge:structure", "colour", "material",
+                                          "castle_type", "alt_name", "name:en") if tags.get(key)}
+        if group is None:
+            groups.append(dict(name=name, gps=point, distance_m=round(distance),
+                               osm=[item_id], tags=tags, map_url=map_url(point)))
+        else:
+            group["osm"].append(item_id)
+            group["tags"].update(tags)
+            if distance < group["distance_m"]:
+                group.update(gps=point, distance_m=round(distance), map_url=map_url(point))
+    return groups
+
+
+def _supported(objects: list, kind: str, metadata: dict, locality: dict) -> dict | None:
+    title, description = (str(metadata[field]) for field in FIELDS[:2])
+    text = " ".join((title, description, *keywords(metadata["keywords"])))
+    place_names = {str(locality.get(field, "")).casefold() for field in
+                   ("location", "city", "region", "country")}
+    named = [obj for obj in objects if any(
+        name.casefold() not in place_names and _contains(title + " " + description, name)
+        for name in (obj["name"], obj["tags"].get("name:en", ""),
+                     *obj["tags"].get("alt_name", "").split(";")))]
+    if named:
+        return named[0] if len(named) == 1 else None
+
+    distinctive = []
+    for obj in objects:
+        tags = obj["tags"]
+        if kind == "bridge" and _contains(title + " " + description, tags.get("bridge:structure", "")):
+            if any(_contains(text, tags.get(key, "")) for key in ("colour", "material")):
+                distinctive.append(obj)
+    if distinctive:
+        return distinctive[0] if len(distinctive) == 1 else None
+
+    # A unique beach at the source pin and an explicit beach foreground are
+    # corroborating context. Distant subjects and background peaks need more.
+    if kind == "beach" and len(objects) == 1 and objects[0]["distance_m"] <= 50:
+        if _contains(title, "beach") and re.search(r"\b(shallow water|swim\w*|beachgoers)\b", description, re.I):
+            return objects[0]
+    return None
+
+
+def _propose(generated: dict, review: dict, name: str) -> dict:
+    before = effective_metadata(generated, review)
+    after = before.copy()
+    for field, limit in (("title", 100), ("description", 350)):
+        original = before[field]
+        if not isinstance(original, str) or not original.strip() or _contains(original, name):
+            continue
+        if original != generated.get(field):
+            continue
+        if field == "title":
+            proposal = f"{name} — {original.strip()}"
+        else:
+            proposal = (f"At {name}, {original[0].lower()}{original[1:]}"
+                        if original.split()[0].casefold() in {"a", "an", "the", "people", "panoramic",
+                                                               "aerial", "sunny", "boats", "green"}
+                        else original)
+        if len(proposal) <= limit:
+            after[field] = proposal
+    words = keywords(before["keywords"])
+    if (words and words == keywords(generated.get("keywords", []))
+            and not any(word.casefold() == name.casefold() for word in words)
+            and len(name) <= 35 and len(name.split()) <= 4 and "," not in name
+            and ":" not in name):
+        distinct = list({word.casefold(): word for word in words}.values())
+        # Never drop an existing distinct keyword to make room.
+        if len(distinct) < 32:
+            after["keywords"] = ", ".join([*distinct, name])
+    return after
+
+
+class Overpass:
+    """Bounded sequential lookups. Store successful empty results as lists."""
+
+    def __init__(self, path: Path, live: bool = False):
+        self.path = path
+        self.entries = load_json(path, {})
+        if not isinstance(self.entries, dict):
+            raise ValueError(f"Expected a JSON object in lookup cache {path}")
+        self.live = live
+        self.hits = 0
+        self.requests = 0
+        self.blocked = False
+
+    @staticmethod
+    def key(gps, kind, radius) -> str:
+        return f"{_key(*gps)}:{kind}:{radius}"
+
+    def search(self, gps, kind: str, radius: int) -> tuple[list | None, str]:
+        key = self.key(gps, kind, radius)
+        if isinstance(self.entries.get(key), list):
+            self.hits += 1
+            return self.entries[key], "cache hit"
+        if not self.live:
+            return None, "cache miss (offline)"
+        if self.blocked or self.requests >= MAX_REQUESTS:
+            return None, "live lookup budget unavailable"
+        if self.requests:
+            time.sleep(2)
+        lat, lon = gps
+        clauses = "".join(f"nwr(around:{radius},{lat},{lon}){tag};"
+                          for tag in SUBJECTS[kind][1])
+        query = f"[out:json][timeout:15][maxsize:16777216];({clauses});out geom;"
+        request = Request(ENDPOINT + "?" + urlencode({"data": query}),
+                          headers={"User-Agent": USER_AGENT})
+        self.requests += 1
+        try:
+            with urlopen(request, timeout=25) as response:
+                data = json.load(response)
+            if not isinstance(data, dict) or data.get("remark") or not isinstance(data.get("elements"), list):
+                raise ValueError("Incomplete Overpass response")
+        except (URLError, OSError, ValueError) as error:
+            self.blocked = True
+            return None, f"Overpass failure: {error}"
+        self.entries[key] = data["elements"]
+        atomic_json(self.path, self.entries)
+        return self.entries[key], "live lookup"
+
+
+def enrich_metadata(generated: dict, review: dict, gps, lookup, locality: dict) -> dict:
+    """Shared evaluation used after metadata generation or by the review CLI."""
+    before = effective_metadata(generated, review)
+    result = dict(before=before, after=before, gps=gps, drone_map=map_url(gps),
+                  locality=locality, object=None, candidates=[], lookups=[])
+    if not result["drone_map"]:
+        return dict(result, reason="invalid or unavailable GPS")
+    if review_status(review) == "rejected":
+        return dict(result, reason="rejected")
+    previous = review.get("geographic_object")
+    if isinstance(previous, dict) and map_url(previous.get("gps")):
+        return dict(result, reason="already enriched", object=previous)
+    if all(before[field] != generated.get(field) for field in FIELDS):
+        if keywords(before["keywords"]) != keywords(generated.get("keywords", [])):
+            return dict(result, reason="manual or unknown field provenance")
+    kind = subject(before)
+    if kind is None:
+        return dict(result, reason="generic or ambiguous subject")
+    result["subject"] = kind
+    elements, status = lookup.search(gps, kind, 500)
+    result["lookups"].append({"radius_m": 500, "status": status})
+    if elements == [] and kind == "beach":
+        description = str(before["description"])
+        if re.search(r"\b(swim\w*|shallow water)\b", description, re.I):
+            wider, status = lookup.search(gps, kind, 1000)
+            result["lookups"].append({"radius_m": 1000, "status": status})
+            if wider is not None:
+                elements = wider
+    if elements is None:
+        return dict(result, reason="lookup unavailable")
+    radius = result["lookups"][-1]["radius_m"]
+    if len(result["lookups"]) > 1 and elements == [] and status not in ("cache hit", "live lookup"):
+        return dict(result, reason="no named object at 500 m; wider lookup unavailable")
+    objects = _named_objects(elements, kind, gps, radius)
+    result["candidates"] = objects
+    found = _supported(objects, kind, before, locality)
+    if found is None:
+        return dict(result, reason="ambiguous or insufficient corroboration" if objects else "no named match")
+    found = dict(found, subject=kind)
+    after = _propose(generated, review, found["name"])
+    return dict(result, after=after, object=found,
+                reason="supported" if after != before else "supported; metadata unchanged")
+
+
+def _sync_export(root: Path, folder: Path, source: Path, clip: dict, review: dict,
+                 metadata: dict) -> tuple:
+    name = key_for(source.name, clip["id"])
+    directory = root / "exports" / "approved" / folder.name
+    target = directory / name
+    manifest = directory / (name + ".source.json")
+    csv_path = directory / "approved_metadata.csv"
+    if not target.exists() and not manifest.exists():
+        return ()
+    spec = load_json(manifest)
+    stat = source.stat()
+    expected = dict(source=str(source.resolve()), source_size=stat.st_size,
+                    source_mtime_ns=stat.st_mtime_ns,
+                    start=float(review.get("start", clip["start"])),
+                    end=float(review.get("end", clip["end"])))
+    if not target.is_file() or not same_export(spec, expected, root):
+        raise ValueError(f"Existing export identity does not match {name}")
+    words = metadata["keywords"]
+    words = ", ".join(words) if isinstance(words, list) else words
+    row = {"Filename": name, "Title": metadata["title"].strip(),
+           "Description": metadata["description"].strip(), "Keywords": words.strip()}
+    updates = [(manifest, dict(spec, metadata={field.title(): row[field.title()] for field in FIELDS}))]
+    if csv_path.is_file():
+        with csv_path.open(newline="", encoding="utf-8") as file:
+            reader = csv.DictReader(file)
+            columns = reader.fieldnames or []
+            rows = list(reader)
+        matches = [item for item in rows if item.get("Filename") == name]
+        if len(matches) != 1 or not set(row).issubset(columns):
+            raise ValueError(f"Cannot safely update export CSV for {name}")
+        matches[0].update(row)
+        updates.append((csv_path, (columns, rows)))
+    return tuple(updates)
+
+
+def _write_updates(root: Path, backup: Path, updates: list) -> None:
+    index_path = backup / "recovery.json"
+    index = load_json(index_path, {})
+    for path, _ in updates:
+        relative = path.relative_to(root)
+        if str(relative) in index:
+            continue
+        index[str(relative)] = path.is_file()
+        if path.is_file():
+            saved = backup / relative
+            saved.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, saved)
+    atomic_json(index_path, index)
+    for path, value in updates:
+        if path.suffix != ".csv":
+            atomic_json(path, value)
+            continue
+        temporary = path.with_suffix(".csv.tmp")
+        columns, rows = value
+        with temporary.open("w", newline="", encoding="utf-8") as file:
+            writer = csv.DictWriter(file, fieldnames=columns)
+            writer.writeheader()
+            writer.writerows(rows)
+        temporary.replace(path)
+
+
+def _selection(root: Path, videos: list, statuses: set, wanted: set):
+    for video in videos:
+        folder = root / "metadata" / "videos" / video["folder"]
+        source_name = video["source"]
+        reviews = load_json(folder / "reviews.json", {})
+        data = load_json(folder / "clip_candidates.json")
+        for clip in data["clips"]:
+            clip_id = clip["id"]
+            review = get_review(reviews, source_name, clip_id)
+            if review_status(review) not in statuses:
+                continue
+            if wanted and (source_name, clip_id) not in wanted:
+                continue
+            yield folder, source_name, clip, review
+
+
+def run(root: Path, lookup: Overpass, videos: list, statuses: set, wanted: set,
+        limit: int, backup: Path | None = None) -> list:
+    localities = load_json(root / "metadata" / "location_details_cache.json", {})
+    selection = list(islice(_selection(root, videos, statuses, wanted), limit))
+    source_names = {item[1] for item in selection}
+    originals = defaultdict(list)
+    for source in (root / "originals").rglob("*"):
+        if (source.name in source_names and source.is_file()
+                and source.resolve().is_relative_to((root / "originals").resolve())):
+            originals[source.name].append(source)
+    gps_by_source = {}
+    report = []
+    for folder, source_name, clip, review in selection:
+        clip_id = clip["id"]
+        status = review_status(review)
+        row = dict(source=source_name, clip=clip_id, status=status, applied=False)
+        report.append(row)
+        record = load_json(folder / "stock_metadata" / (clip_id + ".json"), {})
+        generated = record.get("metadata")
+        if not isinstance(generated, dict):
+            row.update(reason="stock metadata missing")
+            continue
+        matches = originals[source_name]
+        if len(matches) != 1:
+            row.update(reason="missing or ambiguous original", before=effective_metadata(generated, review))
+            continue
+        source = matches[0]
+        if source not in gps_by_source:
+            gps_by_source[source] = source_gps(source)
+        gps = gps_by_source[source]
+        locality = localities.get(_key(*gps), {}) if gps else {}
+        outcome = enrich_metadata(generated, review, gps, lookup, locality)
+        row.update(outcome)
+        if not outcome["object"] or outcome["reason"] == "already enriched":
+            continue
+        after = outcome["after"]
+        try:
+            export_updates = (_sync_export(root, folder, source, clip, review, after)
+                              if status == "approved" and after != outcome["before"] else ())
+        except (OSError, ValueError, TypeError) as error:
+            row.update(reason=f"approved export cannot be synchronized: {error}")
+            continue
+        row["export_updates"] = [str(path.relative_to(root)) for path, _ in export_updates]
+        if backup is None:
+            continue
+        path = folder / "reviews.json"
+        with review_lock(path):
+            reviews = load_json(path, {})
+            if get_review(reviews, source_name, clip_id) != review:
+                row.update(reason="review changed during enrichment")
+                continue
+            updated = dict(review, geographic_object=outcome["object"])
+            updated.update({field: after[field] for field in FIELDS if after[field] != outcome["before"][field]})
+            reviews[key_for(source_name, clip_id)] = updated
+            # Review is the commit marker. If interrupted earlier, a repeat run
+            # computes the same proposal and can finish the export synchronization.
+            _write_updates(root, backup, [*export_updates, (path, reviews)])
+            row["applied"] = True
+    return report
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--dry-run", action="store_true", help="Preview without library writes (default).")
+    modes.add_argument("--apply", action="store_true", help="Save eligible review metadata and export sidecars.")
+    parser.add_argument("--limit", type=int, default=10)
+    parser.add_argument("--status", choices=("pending", "approved", "all"), default="all")
+    parser.add_argument("--candidate", action="append", default=[], metavar="SOURCE:CLIP_ID")
+    parser.add_argument("--cache", type=Path, help="Override the Overpass JSON cache path.")
+    parser.add_argument("--live", action="store_true", help="Permit up to four live Overpass requests.")
+    args = parser.parse_args()
+    if args.limit < 1:
+        parser.error("--limit must be positive")
+    if args.live and not (args.apply or args.cache):
+        parser.error("Live dry-run requires a separate --cache path outside the library.")
+    root = data_root()
+    if args.live:
+        default_cache = root / "metadata" / "geographic_lookup_cache.json"
+        cache_path = (args.cache or default_cache).resolve()
+        protected = ("originals", "metadata", "exports", "previews", "covers", "platforms")
+        if any(cache_path.is_relative_to((root / part).resolve()) for part in protected):
+            if not (args.apply and cache_path == default_cache):
+                parser.error("Live lookups require a separate cache or the dedicated apply cache.")
+    if any(":" not in candidate for candidate in args.candidate):
+        parser.error("--candidate expects SOURCE:CLIP_ID")
+    selected = {tuple(candidate.rsplit(":", 1)) for candidate in args.candidate}
+    statuses = {"pending", "approved"} if args.status == "all" else {args.status}
+    totals, videos = get_library_stats()
+    lookup = Overpass(args.cache or root / "metadata" / "geographic_lookup_cache.json", args.live)
+    backup = (root / "reports" / f"geo-enrichment-backup-{datetime.now():%Y%m%d-%H%M%S-%f}"
+              if args.apply else None)
+    if args.apply:
+        import fcntl
+
+        print(f"Apply backup directory: {backup}", file=sys.stderr)
+
+        with (root / "metadata" / "export.lock").open("a+") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                parser.error("An export or enrichment is already running.")
+            rows = run(root, lookup, videos, statuses, selected, args.limit, backup)
+    else:
+        rows = run(root, lookup, videos, statuses, selected, args.limit)
+    print(json.dumps(dict(mode="apply" if args.apply else "dry-run", totals=totals,
+                          cache_hits=lookup.hits, requests=lookup.requests,
+                          backup=str(backup) if backup and backup.exists() else None,
+                          clips=rows), indent=2, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

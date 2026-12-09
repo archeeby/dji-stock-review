@@ -23,6 +23,7 @@ py-modules = [
   "export_approved",
   "export_stock_platforms",
   "generate_stock_metadata_batch",
+  "geographic_enrichment",
   "library_stats",
   "metadata_enrichment",
   "progress_monitor",

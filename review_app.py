@@ -7,6 +7,7 @@ import streamlit as st
 from library_stats import get_library_stats
 from review_navigation import candidate_order, next_after_decision
 from trim_bounds import MIN_CLIP_SECONDS, editor_duration, normalize_trim, valid_trim
+from geographic_enrichment import map_url, source_gps
 from candidate_reviews import key_for, get_review, review_status, status_label, save_review, undo_review
 
 ROOT = data_root()
@@ -48,6 +49,11 @@ div[class*="st-key-stat_"] {overflow:visible !important}
 div[class*="st-key-stat_"] button {overflow:visible !important;min-height:2.7rem !important}
 
 </style>""", unsafe_allow_html=True)
+
+@st.cache_data(max_entries=512, show_spinner=False)
+def drone_map(source, size, mtime_ns):
+    return map_url(source_gps(Path(source)))
+
 
 @st.cache_data(max_entries=4, show_spinner="Preparing preview...")
 def preview_clip(source, mtime_ns, start, end):
@@ -329,11 +335,21 @@ with right:
         raw_keywords = saved.get("keywords", metadata.get("keywords", []))
         keywords = st.text_area("Keywords", value=", ".join(raw_keywords) if isinstance(raw_keywords, list) else raw_keywords,
                                 height=85, key=f"keywords:{identity}")
+        source_stat = original.stat()
+        drone_link = drone_map(str(original), source_stat.st_size, source_stat.st_mtime_ns)
+        geographic_object = saved.get("geographic_object")
+        object_link = (map_url(geographic_object.get("gps"))
+                       if isinstance(geographic_object, dict) else None)
+        links = [f"[{label}]({url})" for label, url in
+                 (("Drone GPS", drone_link), ("Geographic object", object_link)) if url]
+        if links:
+            st.markdown(" · ".join(links))
     with tab_notes:
         note = st.text_area("Review notes", value=saved.get("note", ""), height=115, key=f"note:{identity}")
 
 def collect(status):
-    return {"status": status, "start": start, "end": end, "title": title.strip(),
+    geography = {"geographic_object": geographic_object} if object_link else {}
+    return {**geography, "status": status, "start": start, "end": end, "title": title.strip(),
             "description": description.strip(), "keywords": keywords.strip(), "note": note.strip()}
 
 def save_decision(status):
