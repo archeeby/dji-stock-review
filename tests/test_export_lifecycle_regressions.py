@@ -98,6 +98,26 @@ class ApprovedExportLifecycleTests(unittest.TestCase):
         self.assertTrue(sidecar.exists())
         self.assertEqual(len([c for c in self.calls if c[0] == "ffmpeg"]), count + 1)
 
+    def test_legacy_sidecar_gets_metadata_without_encoding(self):
+        self.set_reviews(clip_01="approved")
+        self.export()
+        target = self.output("clip_01")
+        sidecar = target.with_name(target.name + ".source.json")
+        legacy = json.loads(sidecar.read_text())
+        legacy.pop("metadata")
+        sidecar.write_text(json.dumps(legacy))
+        video_before = target.read_bytes()
+        original_before = self.source.read_bytes()
+        self.calls.clear()
+        self.export()
+        refreshed = json.loads(sidecar.read_text())
+        self.assertEqual({key: value for key, value in refreshed.items() if key != "metadata"}, legacy)
+        row, = self.csv_rows()
+        self.assertEqual(refreshed["metadata"], {key: row[key] for key in ("Title", "Description", "Keywords")})
+        self.assertEqual(self.calls, [])
+        self.assertEqual(target.read_bytes(), video_before)
+        self.assertEqual(self.source.read_bytes(), original_before)
+
     def test_trim_edit_invalidates_only_changed_export(self):
         self.set_reviews(clip_01="approved", clip_02="approved")
         self.export()

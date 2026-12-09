@@ -249,6 +249,54 @@ def _named_field(original: str, primary: str, local: str, field: str,
     return f"At {name}, {original}"
 
 
+def _has_locality_keywords(review: dict) -> bool:
+    previous = review.get("geographic_locality_keywords")
+    return isinstance(previous, str) and bool(previous) and (
+        keywords(review.get("keywords")) == keywords(previous)
+    )
+
+
+def _editable_keywords(generated: dict, review: dict) -> bool:
+    current = keywords(review.get("keywords", generated.get("keywords", [])))
+    return current == keywords(generated.get("keywords", [])) or _has_locality_keywords(review)
+
+
+def _with_geographic_keywords(current, geographic: list, *, only_missing: bool = False):
+    words = keywords(current)
+    if not words:
+        return current
+    existing = {word.casefold(): word for word in reversed(words)}
+    terms = {}
+    for term in geographic:
+        if not isinstance(term, str):
+            continue
+        term = term.strip()
+        key = term.casefold()
+        if (0 < len(term) <= 35 and len(term.split()) <= 4 and "," not in term and ":" not in term
+                and key not in {"unknown", "n/a", "none"}):
+            terms.setdefault(key, existing.get(key, term) if only_missing else term)
+    if not terms or (only_missing and terms.keys() <= existing.keys()):
+        return current
+    for word in words:
+        terms.setdefault(word.casefold(), word)
+    return ", ".join(list(terms.values())[:32])
+
+
+def _locality_fallback(result: dict, generated: dict, review: dict, reason: str) -> dict:
+    before = result["before"]
+    after = before
+    if _editable_keywords(generated, review):
+        place = result["locality"]
+        words = _with_geographic_keywords(
+            before["keywords"], [place.get(key) for key in ("city", "region", "country")],
+            only_missing=True,
+        )
+        if words != before["keywords"]:
+            after = dict(before, keywords=words)
+    return dict(result, reason=reason, after=after,
+                proposal="locality-only" if after != before else None)
+
+
 def _propose(generated: dict, review: dict, obj: dict, locality: dict) -> dict:
     before = effective_metadata(generated, review)
     after = before.copy()
@@ -265,21 +313,10 @@ def _propose(generated: dict, review: dict, obj: dict, locality: dict) -> dict:
         if len(proposal) <= limit:
             after[field] = proposal
 
-    words = keywords(before["keywords"])
-    if words and words == keywords(generated.get("keywords", [])):
+    if _editable_keywords(generated, review):
         aliases = obj["tags"].get("alt_name", "").split(";")
         geographic = [primary, local, locality.get("city"), locality.get("country"), *aliases]
-        terms = {}
-        for term in geographic:
-            if not isinstance(term, str):
-                continue
-            term = term.strip()
-            if 0 < len(term) <= 35 and len(term.split()) <= 4 and "," not in term and ":" not in term:
-                terms.setdefault(term.casefold(), term)
-        if terms:
-            for word in words:
-                terms.setdefault(word.casefold(), word)
-            after["keywords"] = ", ".join(list(terms.values())[:32])
+        after["keywords"] = _with_geographic_keywords(before["keywords"], geographic)
     return after
 
 
@@ -335,7 +372,7 @@ def enrich_metadata(generated: dict, review: dict, gps, lookup, locality: dict) 
     """Shared evaluation used after metadata generation or by the review CLI."""
     before = effective_metadata(generated, review)
     result = dict(before=before, after=before, gps=gps, drone_map=map_url(gps),
-                  locality=locality, object=None, candidates=[], lookups=[])
+                  locality=locality, object=None, candidates=[], lookups=[], proposal=None)
     if not result["drone_map"]:
         return dict(result, reason="invalid or unavailable GPS")
     if review_status(review) == "rejected":
@@ -343,12 +380,15 @@ def enrich_metadata(generated: dict, review: dict, gps, lookup, locality: dict) 
     previous = review.get("geographic_object")
     if isinstance(previous, dict) and map_url(previous.get("gps")):
         return dict(result, reason="already enriched", object=previous)
-    if all(before[field] != generated.get(field) for field in FIELDS):
-        if keywords(before["keywords"]) != keywords(generated.get("keywords", [])):
-            return dict(result, reason="manual or unknown field provenance")
-    kind = subject(before)
+    if not _editable_keywords(generated, review) and all(
+        before[field] != generated.get(field) for field in FIELDS[:2]
+    ):
+        return dict(result, reason="manual or unknown field provenance")
+    evidence = (dict(before, keywords=generated.get("keywords", []))
+                if _has_locality_keywords(review) else before)
+    kind = subject(evidence)
     if kind is None:
-        return dict(result, reason="generic or ambiguous subject")
+        return _locality_fallback(result, generated, review, "generic or ambiguous subject")
     result["subject"] = kind
     elements, status = lookup.search(gps, kind, 500)
     result["lookups"].append({"radius_m": 500, "status": status})
@@ -360,18 +400,19 @@ def enrich_metadata(generated: dict, review: dict, gps, lookup, locality: dict) 
             if wider is not None:
                 elements = wider
     if elements is None:
-        return dict(result, reason="lookup unavailable")
+        return _locality_fallback(result, generated, review, "lookup unavailable")
     radius = result["lookups"][-1]["radius_m"]
     if len(result["lookups"]) > 1 and elements == [] and status not in ("cache hit", "live lookup"):
-        return dict(result, reason="no named object at 500 m; wider lookup unavailable")
+        return _locality_fallback(result, generated, review, "no named object at 500 m; wider lookup unavailable")
     objects = _named_objects(elements, kind, gps, radius)
     result["candidates"] = objects
-    found = _supported(objects, kind, before, locality)
+    found = _supported(objects, kind, evidence, locality)
     if found is None:
-        return dict(result, reason="ambiguous or insufficient corroboration" if objects else "no named match")
+        reason = "ambiguous or insufficient corroboration" if objects else "no named match"
+        return _locality_fallback(result, generated, review, reason)
     found = dict(found, subject=kind)
     after = _propose(generated, review, found, locality)
-    return dict(result, after=after, object=found,
+    return dict(result, after=after, object=found, proposal="named-object",
                 reason="supported" if after != before else "supported; metadata unchanged")
 
 
@@ -453,9 +494,9 @@ def _selection(root: Path, videos: list, statuses: set, wanted: set):
 
 
 def run(root: Path, lookup: Overpass, videos: list, statuses: set, wanted: set,
-        limit: int, backup: Path | None = None) -> list:
+        limit: int, backup: Path | None = None, offset: int = 0) -> list:
     localities = load_json(root / "metadata" / "location_details_cache.json", {})
-    selection = list(islice(_selection(root, videos, statuses, wanted), limit))
+    selection = list(islice(_selection(root, videos, statuses, wanted), offset, offset + limit))
     source_names = {item[1] for item in selection}
     originals = defaultdict(list)
     for source in (root / "originals").rglob("*"):
@@ -485,7 +526,7 @@ def run(root: Path, lookup: Overpass, videos: list, statuses: set, wanted: set,
         locality = localities.get(_key(*gps), {}) if gps else {}
         outcome = enrich_metadata(generated, review, gps, lookup, locality)
         row.update(outcome)
-        if not outcome["object"] or outcome["reason"] == "already enriched":
+        if not outcome["proposal"]:
             continue
         after = outcome["after"]
         try:
@@ -503,7 +544,12 @@ def run(root: Path, lookup: Overpass, videos: list, statuses: set, wanted: set,
             if get_review(reviews, source_name, clip_id) != review:
                 row.update(reason="review changed during enrichment")
                 continue
-            updated = dict(review, geographic_object=outcome["object"])
+            updated = dict(review)
+            if outcome["object"]:
+                updated["geographic_object"] = outcome["object"]
+                updated.pop("geographic_locality_keywords", None)
+            else:
+                updated["geographic_locality_keywords"] = after["keywords"]
             updated.update({field: after[field] for field in FIELDS if after[field] != outcome["before"][field]})
             reviews[key_for(source_name, clip_id)] = updated
             # Review is the commit marker. If interrupted earlier, a repeat run
@@ -519,6 +565,7 @@ def main() -> None:
     modes.add_argument("--dry-run", action="store_true", help="Preview without library writes (default).")
     modes.add_argument("--apply", action="store_true", help="Save eligible review metadata and export sidecars.")
     parser.add_argument("--limit", type=int, default=10)
+    parser.add_argument("--offset", type=int, default=0, help="Skip this many candidates in the filtered queue.")
     parser.add_argument("--status", choices=("pending", "approved", "all"), default="all")
     parser.add_argument("--candidate", action="append", default=[], metavar="SOURCE:CLIP_ID")
     parser.add_argument("--cache", type=Path, help="Override the Overpass JSON cache path.")
@@ -526,6 +573,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.limit < 1:
         parser.error("--limit must be positive")
+    if args.offset < 0:
+        parser.error("--offset must be nonnegative")
     if args.live and not (args.apply or args.cache):
         parser.error("Live dry-run requires a separate --cache path outside the library.")
     root = data_root()
@@ -554,10 +603,13 @@ def main() -> None:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 parser.error("An export or enrichment is already running.")
-            rows = run(root, lookup, videos, statuses, selected, args.limit, backup)
+            rows = run(root, lookup, videos, statuses, selected, args.limit, backup, offset=args.offset)
     else:
-        rows = run(root, lookup, videos, statuses, selected, args.limit)
+        rows = run(root, lookup, videos, statuses, selected, args.limit, offset=args.offset)
+    proposals = {kind: sum(row.get("proposal") == kind for row in rows)
+                 for kind in ("named-object", "locality-only")}
     print(json.dumps(dict(mode="apply" if args.apply else "dry-run", totals=totals,
+                          offset=args.offset, next_offset=args.offset + len(rows), proposals=proposals,
                           cache_hits=lookup.hits, requests=lookup.requests,
                           backup=str(backup) if backup and backup.exists() else None,
                           clips=rows), indent=2, ensure_ascii=False))

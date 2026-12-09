@@ -143,7 +143,9 @@ class GeographicEnrichmentTests(unittest.TestCase):
         for elements in ([bridge(colour="blue")], [bridge(), bridge(2, "Another bridge")]):
             result = self.evaluate(elements)
             self.assertIsNone(result["object"])
-            self.assertEqual(result["before"], result["after"])
+            self.assertEqual(result["before"]["title"], result["after"]["title"])
+            self.assertEqual(result["before"]["description"], result["after"]["description"])
+            self.assertEqual(result["proposal"], "locality-only")
         self.assertEqual(self.evaluate([])["reason"], "no named match")
         self.assertEqual(self.evaluate([bridge()], {"status": "rejected"})["reason"], "rejected")
 
@@ -183,6 +185,41 @@ class GeographicEnrichmentTests(unittest.TestCase):
             self.assertIsNone(enrich_metadata(incomplete, {}, GPS, lookup, {})["object"])
         lookup = self.lookup({cache_key: [river, alternative]})
         self.assertIsNone(enrich_metadata(metadata, {}, GPS, lookup, {})["object"])
+
+    def test_locality_fallback_adds_only_missing_names_to_untouched_keywords(self):
+        lookup = self.lookup({Overpass.key(GPS, "bridge", 500): []})
+        place = {"city": "Lozovac", "region": "lozovac", "country": "Croatia"}
+        full = dict(TEXT, keywords=[f"scene {i}" for i in range(31)] + ["CROATIA"])
+        result = enrich_metadata(full, {}, GPS, lookup, place)
+        words = result["after"]["keywords"].split(", ")
+        self.assertEqual(result["proposal"], "locality-only")
+        self.assertIsNone(result["object"])
+        self.assertEqual(words[:2], ["Lozovac", "CROATIA"])
+        self.assertEqual(len(words), 32)
+        again = enrich_metadata(full, {"keywords": result["after"]["keywords"],
+                                       "geographic_locality_keywords": result["after"]["keywords"]},
+                                GPS, lookup, place)
+        self.assertIsNone(again["proposal"])
+        self.assertEqual(again["after"]["keywords"], result["after"]["keywords"])
+        for manual in ("my hand-edited keywords", ""):
+            reviewed = enrich_metadata(TEXT, {"keywords": manual}, GPS, lookup, place)
+            self.assertEqual(reviewed["after"]["keywords"], manual)
+        self.assertIsNone(enrich_metadata(TEXT, {}, GPS, lookup, {"city": "Unknown"})["proposal"])
+
+    def test_locality_fallback_does_not_prevent_later_named_proposal(self):
+        lookup = self.lookup({Overpass.key(GPS, "bridge", 500): []})
+        place = {"city": "Lozovac", "region": "Lake County", "country": "Croatia"}
+        metadata = dict(TEXT, title="Maslenički most at dawn", description="Rocky terrain at dawn.")
+        local = enrich_metadata(metadata, {}, GPS, lookup, place)["after"]["keywords"]
+        self.assertIn("Lake County", local)
+        lookup = self.lookup({Overpass.key(GPS, "bridge", 500): [bridge()]})
+        reviewed = {"keywords": local, "geographic_locality_keywords": local}
+        named = enrich_metadata(metadata, reviewed, GPS, lookup, place)
+        self.assertEqual(named["proposal"], "named-object")
+        self.assertIn("Maslenički most", named["after"]["keywords"])
+        edited = dict(reviewed, keywords="my hand-edited keywords")
+        self.assertEqual(enrich_metadata(TEXT, edited, GPS, lookup, place)["after"]["keywords"],
+                         edited["keywords"])
 
     def test_geometry_uses_nearby_segment(self):
         way = {"geometry": [{"lat": 44.221, "lon": 15.52}, {"lat": 44.221, "lon": 15.54}]}
@@ -242,6 +279,9 @@ class GeographicEnrichmentTests(unittest.TestCase):
             self.assertEqual([path.read_bytes() for path in protected], original)
             first = run(*args, {"approved", "pending"}, set(), 10, root / "backup")
             second = run(*args, {"approved", "pending"}, set(), 10, root / "backup2")
+            next_page = run(*args, {"approved", "pending"}, set(), 1, offset=1)
+            self.assertEqual([row["clip"] for row in next_page], ["pending"])
+            self.assertEqual(next_page[0]["reason"], "already enriched")
         self.assertEqual([row["clip"] for row in first], ["approved", "pending"])
         self.assertTrue(all(row["applied"] for row in first))
         self.assertTrue(all(row["reason"] == "already enriched" for row in second))
