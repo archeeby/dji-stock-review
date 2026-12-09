@@ -202,6 +202,23 @@ def _supported(objects: list, kind: str, metadata: dict, locality: dict) -> dict
     if distinctive:
         return distinctive[0] if len(distinctive) == 1 else None
 
+    if kind == "castle":
+        structure = r"(?:castle|fortress|fort|fortification)"
+        ruins = rf"\b(?:{structure} ruins?|ruins? of (?:a |the )?{structure})\b"
+        if any(re.search(ruins, field, re.I) for field in (title, description)):
+            fortresses = [obj for obj in objects if obj["tags"].get("castle_type") == "fortress"]
+            if len(fortresses) == 1 and all(
+                obj is fortresses[0] or (
+                    obj["tags"].get("castle_type") == "palace"
+                    and obj["distance_m"] > fortresses[0]["distance_m"]
+                ) for obj in objects
+            ):
+                return fortresses[0]
+
+    if kind == "river" and len(objects) == 1:
+        if all(re.search(r"\brivers?\b", field, re.I) for field in (title, description)):
+            return objects[0]
+
     # A unique beach at the source pin and an explicit beach foreground are
     # corroborating context. Distant subjects and background peaks need more.
     if kind == "beach" and len(objects) == 1 and objects[0]["distance_m"] <= 50:

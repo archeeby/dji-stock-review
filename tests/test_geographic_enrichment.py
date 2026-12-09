@@ -147,6 +147,43 @@ class GeographicEnrichmentTests(unittest.TestCase):
         self.assertEqual(self.evaluate([])["reason"], "no named match")
         self.assertEqual(self.evaluate([bridge()], {"status": "rejected"})["reason"], "rejected")
 
+    def test_castle_ruins_select_closer_fortress_over_palace(self):
+        fortress = bridge(name="Stone Fortress", castle_type="fortress")
+        palace = bridge(2, "Old Palace", castle_type="palace", colour="white")
+        palace["lat"] = 44.223
+        other_fortress = bridge(3, "Another Fortress", castle_type="fortress")
+        cache_key = Overpass.key(GPS, "castle", 500)
+        metadata = dict(TEXT, title="Castle Ruins over a Harbor",
+                        description="A coastal castle ruins scene.")
+        lookup = self.lookup({cache_key: [palace, fortress]})
+        result = enrich_metadata(metadata, {}, GPS, lookup, {})
+        self.assertEqual(result["object"]["name"], "Stone Fortress")
+        for alternatives in ([fortress, other_fortress],
+                             [fortress, bridge(4, "Unknown Castle")]):
+            lookup = self.lookup({cache_key: alternatives})
+            self.assertIsNone(enrich_metadata(metadata, {}, GPS, lookup, {})["object"])
+        closer_palace = dict(palace, lat=44.2205)
+        lookup = self.lookup({cache_key: [fortress, closer_palace]})
+        self.assertIsNone(enrich_metadata(metadata, {}, GPS, lookup, {})["object"])
+        lookup = self.lookup({cache_key: [palace, fortress]})
+        unrelated = dict(metadata, title="Coastal Castle", description="Roman bath ruins beside it.")
+        self.assertIsNone(enrich_metadata(unrelated, {}, GPS, lookup, {})["object"])
+
+    def test_river_requires_one_candidate_and_explicit_title_and_description(self):
+        river = {"type": "way", "id": 1, "lat": 44.222, "lon": 15.53,
+                 "tags": {"name": "Example Waterway"}}
+        duplicate = dict(river, id=2)
+        alternative = dict(river, id=3, tags={"name": "Another Waterway"})
+        cache_key = Overpass.key(GPS, "river", 500)
+        metadata = dict(TEXT, title="River Through a Valley", description="A river winds past hills.")
+        lookup = self.lookup({cache_key: [river, duplicate]})
+        self.assertEqual(enrich_metadata(metadata, {}, GPS, lookup, {})["object"]["name"], "Example Waterway")
+        for incomplete in (dict(metadata, title="A Valley from Above"),
+                           dict(metadata, description="Water winds past hills.")):
+            self.assertIsNone(enrich_metadata(incomplete, {}, GPS, lookup, {})["object"])
+        lookup = self.lookup({cache_key: [river, alternative]})
+        self.assertIsNone(enrich_metadata(metadata, {}, GPS, lookup, {})["object"])
+
     def test_geometry_uses_nearby_segment(self):
         way = {"geometry": [{"lat": 44.221, "lon": 15.52}, {"lat": 44.221, "lon": 15.54}]}
         latitude, longitude = nearest_point(GPS, way)
