@@ -1,10 +1,12 @@
 import csv
+import io
 import json
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 from urllib.error import URLError
+from urllib.parse import parse_qs
 
 from candidate_reviews import atomic_json
 from geographic_enrichment import (Overpass, enrich_metadata, map_url, nearest_point,
@@ -24,6 +26,138 @@ TEXT = {
 def bridge(osm_id=1, name="Maslenički most", **tags):
     return {"type": "way", "id": osm_id, "lat": 44.221, "lon": 15.53,
             "tags": {"name": name, "bridge:structure": "arch", "colour": "red", **tags}}
+
+
+def offline_row(gps, kind="bridge", radius=500):
+    return {"gps": gps, "subject": kind,
+            "lookups": [{"status": "cache miss (offline)", "radius_m": radius}]}
+
+
+def bulk_response(*groups):
+    elements = []
+    for group in groups:
+        elements.extend(group)
+        elements.append({"type": "count", "tags": {"total": str(len(group))}})
+    return io.BytesIO(json.dumps({"elements": elements}).encode())
+
+
+class BulkOverpassTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.cache = Path(temporary.name) / "cache.json"
+        self.journal = Path(temporary.name) / "journal.json"
+
+    def test_ten_and_eleven_keys_use_one_and_two_posts(self):
+        for size in (10, 11):
+            with self.subTest(size=size):
+                cache = self.cache.with_stem(f"cache-{size}")
+                journal = self.journal.with_stem(f"journal-{size}")
+                rows = [offline_row((44.22, 15.53 + i / 1000)) for i in range(size)]
+                report = {"clips": [rows[0], *rows]}
+                lookup = Overpass(cache, live=True)
+                responses = [bulk_response(*([[]] * 10)), bulk_response([])]
+                with patch("geographic_enrichment.urlopen", side_effect=responses) as http, patch(
+                    "geographic_enrichment.time.sleep"
+                ) as pause, patch("geographic_enrichment.time.time", return_value=100):
+                    history = lookup.bulk_lookup(report, journal, request_budget=2)
+                expected_sizes = [10] if size == 10 else [10, 1]
+                self.assertEqual(http.call_count, len(expected_sizes))
+                self.assertEqual([len(entry["keys"]) for entry in history], expected_sizes)
+                self.assertEqual(pause.call_count, size - 10)
+                if size == 11:
+                    pause.assert_called_once_with(5)
+                for call, count in zip(http.call_args_list, expected_sizes, strict=True):
+                    request = call.args[0]
+                    self.assertEqual(request.get_method(), "POST")
+                    query = parse_qs(request.data.decode())["data"][0]
+                    self.assertEqual(query.count("out count;"), count)
+                self.assertEqual(len(json.loads(cache.read_text())), size)
+                self.assertEqual(json.loads(journal.read_text()), history)
+
+    def test_separate_selectors_and_geometry_for_overlapping_keys(self):
+        near = dict(bridge(), geometry=[{"lat": 44.221, "lon": 15.53}])
+        far = dict(bridge(2, "Outside radius"), lon=15.55,
+                   geometry=[{"lat": 44.221, "lon": 15.55}])
+        beach = {"type": "node", "id": 3, "lat": 44.22, "lon": 15.53,
+                 "tags": {"natural": "beach", "name": "Beach"}}
+        report = {"clips": [offline_row(GPS), offline_row(GPS, "beach"),
+                            offline_row(GPS, radius=1000)]}
+        lookup = Overpass(self.cache, live=True)
+        with patch("geographic_enrichment.urlopen",
+                   return_value=bulk_response([near, far], [beach], [near])) as http:
+            lookup.bulk_lookup(report, self.journal, request_budget=1)
+        request = http.call_args.args[0]
+        query = parse_qs(request.data.decode())["data"][0]
+        self.assertIn('nwr(around:500,44.22,15.53)["man_made"="bridge"]', query)
+        self.assertIn('nwr(around:500,44.22,15.53)["natural"="beach"]["name"];)->.k1;', query)
+        self.assertIn('nwr(around:1000,44.22,15.53)["man_made"="bridge"]', query)
+        self.assertEqual(lookup.search(GPS, "beach", 500), ([beach], "cache hit"))
+        self.assertEqual(lookup.search(GPS, "bridge", 1000), ([near], "cache hit"))
+        outcome = enrich_metadata(TEXT, {}, GPS, lookup, {})
+        self.assertEqual([item["name"] for item in outcome["candidates"]], [near["tags"]["name"]])
+
+    def test_resume_reuses_legacy_cache_and_obeys_total_budget(self):
+        rows = [offline_row(GPS, kind) for kind in ("bridge", "beach", "river")]
+        seed_key = Overpass.key(GPS, "bridge", 500)
+        atomic_json(self.cache, {seed_key: []})
+        atomic_json(self.journal, [{"key": seed_key, "state": "success", "finished": 100}])
+        report = {"clips": rows}
+        with patch("geographic_enrichment.urlopen") as http:
+            Overpass(self.cache, live=True).bulk_lookup(report, self.journal, request_budget=1)
+            http.assert_not_called()
+        with patch("geographic_enrichment.urlopen",
+                   side_effect=[bulk_response([]), bulk_response([])]) as http, patch(
+            "geographic_enrichment.time.sleep"
+        ):
+            for budget in (2, 3, 3):
+                Overpass(self.cache, live=True).bulk_lookup(
+                    report, self.journal, request_budget=budget, batch_size=1)
+        self.assertEqual(http.call_count, 2)
+        history = json.loads(self.journal.read_text())
+        self.assertEqual([entry["keys"] for entry in history[1:]],
+                         [[Overpass.key(GPS, kind, 500)] for kind in ("beach", "river")])
+        self.assertEqual(len(json.loads(self.cache.read_text())), 3)
+
+    def test_failed_or_incomplete_response_preserves_previous_batch_and_stops(self):
+        report = {"clips": [offline_row(GPS, kind)
+                            for kind in ("bridge", "beach", "river", "castle", "lake")]}
+        failures = {
+            "overload": URLError("overload"),
+            "timeout": TimeoutError("timed out"),
+            "invalid JSON": io.BytesIO(b"{"),
+            "missing delimiter": bulk_response([]),
+            "wrong count": io.BytesIO(b'{"elements":[{"type":"count","tags":{"total":"1"}}]}'),
+            "provider remark": io.BytesIO(b'{"remark":"runtime error","elements":[]}'),
+            "malformed geometry": bulk_response([], [dict(bridge(), geometry=[None])]),
+        }
+        for index, (case, failure) in enumerate(failures.items()):
+            with self.subTest(case=case):
+                cache = self.cache.with_stem(f"cache-{index}")
+                journal = self.journal.with_stem(f"journal-{index}")
+                lookup = Overpass(cache, live=True)
+                with patch("geographic_enrichment.urlopen",
+                           side_effect=[bulk_response([], []), failure]) as http, patch(
+                    "geographic_enrichment.time.sleep"
+                ):
+                    history = lookup.bulk_lookup(report, journal, request_budget=3, batch_size=2)
+                    self.assertEqual(http.call_count, 2)
+                    with self.assertRaisesRegex(ValueError, "failed or interrupted"):
+                        Overpass(cache, live=True).bulk_lookup(report, journal, request_budget=3)
+                    self.assertEqual(http.call_count, 2)
+                self.assertEqual([entry["state"] for entry in history], ["success", "failed"])
+                self.assertEqual(json.loads(journal.read_text()), history)
+                self.assertEqual(json.loads(cache.read_text()),
+                                 {Overpass.key(GPS, kind, 500): [] for kind in ("bridge", "beach")})
+
+    def test_interrupted_attempt_blocks_restart(self):
+        atomic_json(self.journal, [{"keys": [Overpass.key(GPS, "bridge", 500)], "state": "in-flight"}])
+        report = {"clips": [offline_row(GPS)]}
+        with patch("geographic_enrichment.urlopen") as http:
+            with self.assertRaisesRegex(ValueError, "failed or interrupted"):
+                Overpass(self.cache, live=True).bulk_lookup(report, self.journal, request_budget=2)
+            http.assert_not_called()
+        self.assertFalse(self.cache.exists())
 
 
 class GeographicEnrichmentTests(unittest.TestCase):
