@@ -412,6 +412,62 @@ class GeographicEnrichmentTests(unittest.TestCase):
         self.assertAlmostEqual(latitude, 44.221)
         self.assertAlmostEqual(longitude, GPS[1])
 
+    def test_explicit_beach_foreground_allows_only_distant_competitors(self):
+        primary = {"type": "node", "id": 1, "lat": GPS[0], "lon": GPS[1],
+                   "tags": {"name": "Primary beach", "name:en": "Main Beach"}}
+        other = dict(primary, id=2, lat=GPS[0] + 0.002, tags={"name": "Another beach"})
+        metadata = dict(TEXT, title="Sunny Beach Aerial", description="People swim along the beach.")
+        key = Overpass.key(GPS, "beach", 500)
+        with_distant = self.lookup({key: [other, primary]})
+        outcome = enrich_metadata(metadata, {}, GPS, with_distant, {})
+        self.assertEqual(outcome["object"]["name"], "Primary beach")
+        self.assertIn("Main Beach", outcome["after"]["title"])
+        self.assertIn("Primary beach", outcome["after"]["description"])
+        close = self.lookup({key: [dict(other, lat=GPS[0] + 0.0007), primary]})
+        self.assertIsNone(enrich_metadata(metadata, {}, GPS, close, {})["object"])
+        offset_pin = self.lookup({key: [other, dict(primary, lat=GPS[0] + 0.0003)]})
+        self.assertIsNone(enrich_metadata(metadata, {}, GPS, offset_pin, {})["object"])
+        without_foreground = dict(metadata, description="A distant beach behind a hillside.")
+        self.assertIsNone(enrich_metadata(without_foreground, {}, GPS, with_distant, {})["object"])
+        pool = dict(metadata, description="People swim in a resort pool with a beach in the distance.")
+        self.assertIsNone(enrich_metadata(pool, {}, GPS, with_distant, {})["object"])
+
+    def test_stone_arch_scene_needs_unique_nearby_historic_stone_humpback_bridge(self):
+        historic = bridge(name="Historic Crossing", **{
+            "bridge:structure": "humpback", "historic": "yes", "material": "limestone"})
+        competitor = dict(bridge(2, "Other crossing"), lat=GPS[0] + 0.002)
+        metadata = dict(TEXT, title="Night Skyline with Stone Arch Bridge",
+                        description="A stone arch bridge spans a waterway.", keywords=["stone bridge"])
+        historic = dict(historic, lat=GPS[0])
+        self.assertEqual(self.evaluate([competitor, historic], metadata=metadata)["object"]["name"],
+                         "Historic Crossing")
+        close = dict(competitor, lat=GPS[0] + 0.0003)
+        self.assertIsNone(self.evaluate([close, historic], metadata=metadata)["object"])
+        unclassified = dict(close, lat=GPS[0], tags={"name": "Unclassified crossing"})
+        self.assertIsNone(self.evaluate([unclassified, historic], metadata=metadata)["object"])
+        recent = dict(historic, tags=dict(historic["tags"], historic="no"))
+        self.assertIsNone(self.evaluate([recent], metadata=metadata)["object"])
+
+    def test_fortress_tower_and_walls_require_nearby_fortress_and_farther_palace(self):
+        fortress = bridge(name="Stone Fortress", castle_type="fortress")
+        fortress = dict(fortress, lat=GPS[0] + 0.0006)
+        palace = dict(bridge(2, "City Palace", castle_type="palace"), lat=GPS[0] + 0.003)
+        metadata = dict(TEXT, title="Cityscape with Castle and Harbor",
+                        description="The historic castle tower and walls overlook a busy harbor.")
+        key = Overpass.key(GPS, "castle", 500)
+        lookup = self.lookup({key: [palace, fortress]})
+        self.assertEqual(enrich_metadata(metadata, {}, GPS, lookup, {})["object"]["name"],
+                         "Stone Fortress")
+        unrelated_walls = dict(metadata, description="A castle tower overlooks the harbor. Garden walls surround a yard.")
+        self.assertIsNone(enrich_metadata(unrelated_walls, {}, GPS, lookup, {})["object"])
+        closer_palace = self.lookup({key: [dict(palace, lat=GPS[0]), fortress]})
+        self.assertIsNone(enrich_metadata(metadata, {}, GPS, closer_palace, {})["object"])
+        another_fortress = dict(palace, tags=dict(palace["tags"], castle_type="fortress"))
+        competing = self.lookup({key: [another_fortress, fortress]})
+        self.assertIsNone(enrich_metadata(metadata, {}, GPS, competing, {})["object"])
+        distant = self.lookup({key: [palace, dict(fortress, lat=GPS[0] + 0.002)]})
+        self.assertIsNone(enrich_metadata(metadata, {}, GPS, distant, {})["object"])
+
     def test_cache_distinguishes_empty_result_from_failure(self):
         lookup = Overpass(self.cache, live=True)
         with patch("geographic_enrichment.urlopen", side_effect=URLError("timeout")) as request:

@@ -175,7 +175,7 @@ def _named_objects(elements: list, kind: str, gps, radius: int) -> list:
         group = next((g for g in groups if g["name"].casefold() == name.casefold()
                       and _distance(g["gps"], point) <= 150), None)
         tags = {key: tags[key] for key in ("bridge:structure", "colour", "material",
-                                          "castle_type", "alt_name", "name:en") if tags.get(key)}
+                                          "historic", "castle_type", "alt_name", "name:en") if tags.get(key)}
         if group is None:
             groups.append(dict(name=name, gps=point, distance_m=round(distance),
                                osm=[item_id], tags=tags, map_url=map_url(point)))
@@ -189,11 +189,12 @@ def _named_objects(elements: list, kind: str, gps, radius: int) -> list:
 
 def _supported(objects: list, kind: str, metadata: dict, locality: dict) -> dict | None:
     title, description = (str(metadata[field]) for field in FIELDS[:2])
-    text = " ".join((title, description, *keywords(metadata["keywords"])))
+    scene = f"{title} {description}"
+    text = " ".join((scene, *keywords(metadata["keywords"])))
     place_names = {str(locality.get(field, "")).casefold() for field in
                    ("location", "city", "region", "country")}
     named = [obj for obj in objects if any(
-        name.casefold() not in place_names and _contains(title + " " + description, name)
+        name.casefold() not in place_names and _contains(scene, name)
         for name in (obj["name"], obj["tags"].get("name:en", "").strip()))]
     if named:
         return named[0] if len(named) == 1 else None
@@ -201,34 +202,56 @@ def _supported(objects: list, kind: str, metadata: dict, locality: dict) -> dict
     distinctive = []
     for obj in objects:
         tags = obj["tags"]
-        if kind == "bridge" and _contains(title + " " + description, tags.get("bridge:structure", "")):
+        if kind == "bridge" and _contains(scene, tags.get("bridge:structure", "")):
             if any(_contains(text, tags.get(key, "")) for key in ("colour", "material")):
                 distinctive.append(obj)
     if distinctive:
         return distinctive[0] if len(distinctive) == 1 else None
 
+    if kind == "bridge" and _contains(scene, "stone arch bridge"):
+        nearby_arches = [obj for obj in objects if obj["distance_m"] <= 50
+                         and obj["tags"].get("bridge:structure") in {"arch", "humpback"}]
+        if len(nearby_arches) == 1:
+            bridge = nearby_arches[0]
+            tags = bridge["tags"]
+            if (tags.get("bridge:structure") == "humpback" and tags.get("historic") == "yes"
+                    and tags.get("material") in {"stone", "limestone", "sandstone", "granite"}
+                    and all(obj is bridge or obj["distance_m"] > bridge["distance_m"]
+                            for obj in objects)):
+                return bridge
+
     if kind == "castle":
         structure = r"(?:castle|fortress|fort|fortification)"
         ruins = rf"\b(?:{structure} ruins?|ruins? of (?:a |the )?{structure})\b"
-        if any(re.search(ruins, field, re.I) for field in (title, description)):
-            fortresses = [obj for obj in objects if obj["tags"].get("castle_type") == "fortress"]
-            if len(fortresses) == 1 and all(
-                obj is fortresses[0] or (
-                    obj["tags"].get("castle_type") == "palace"
-                    and obj["distance_m"] > fortresses[0]["distance_m"]
-                ) for obj in objects
+        fortresses = [obj for obj in objects if obj["tags"].get("castle_type") == "fortress"]
+        if len(fortresses) == 1:
+            fortress = fortresses[0]
+            ruins_visible = any(re.search(ruins, field, re.I) for field in (title, description))
+            walls_and_tower = (fortress["distance_m"] <= 100
+                               and re.search(rf"\b{structure} (?:towers? and walls?|walls? and towers?)\b",
+                                             description, re.I))
+            if (ruins_visible or walls_and_tower) and all(
+                obj is fortress or (obj["tags"].get("castle_type") == "palace"
+                                    and obj["distance_m"] > fortress["distance_m"])
+                for obj in objects
             ):
-                return fortresses[0]
+                return fortress
 
     if kind == "river" and len(objects) == 1:
         if all(re.search(r"\brivers?\b", field, re.I) for field in (title, description)):
             return objects[0]
 
-    # A unique beach at the source pin and an explicit beach foreground are
-    # corroborating context. Distant subjects and background peaks need more.
-    if kind == "beach" and len(objects) == 1 and objects[0]["distance_m"] <= 50:
-        if _contains(title, "beach") and re.search(r"\b(shallow water|swim\w*|beachgoers)\b", description, re.I):
+    if (kind == "beach" and _contains(title, "beach")
+            and re.search(r"\b(shallow water|swim\w*|beachgoers)\b", description, re.I)):
+        if len(objects) == 1 and objects[0]["distance_m"] <= 50:
             return objects[0]
+        if (len(objects) > 1 and re.search(r"\b(?:beach(?:es)?|shore(?:line)?s?)\b", description, re.I)
+                and not re.search(r"\bpools?\b", description, re.I)):
+            closest = min(objects, key=lambda obj: obj["distance_m"])
+            distance = closest["distance_m"]
+            if distance <= 20 and all(obj is closest or obj["distance_m"] - distance >= 100
+                                      for obj in objects):
+                return closest
     return None
 
 
