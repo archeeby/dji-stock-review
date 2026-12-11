@@ -10,6 +10,7 @@ import sys
 import time
 from collections import defaultdict
 from datetime import datetime
+from http.client import HTTPException
 from itertools import islice
 from pathlib import Path
 from urllib.error import URLError
@@ -24,6 +25,9 @@ from workspace_paths import data_root, same_export
 ENDPOINT = "https://ovp.dresel.systems/api/interpreter"
 USER_AGENT = "DroneStockLocal/1.1 (+https://github.com/archeeby/dji-stock-review)"
 MAX_REQUESTS = 4
+BULK_BATCH_SIZE = 10
+BULK_PAUSE_SECONDS = 5
+QUERY_SETTINGS = "[out:json][timeout:15][maxsize:16777216];"
 ENRICHED_KEYWORD_LIMIT = 49
 FIELDS = ("title", "description", "keywords")
 SUBJECTS = {
@@ -334,6 +338,56 @@ def _propose(generated: dict, review: dict, obj: dict, locality: dict) -> dict:
     return after
 
 
+def _overpass_selectors(gps, kind, radius: int) -> str:
+    lat, lon = gps
+    return "".join(f"nwr(around:{radius},{lat},{lon}){tag};" for tag in SUBJECTS[kind][1])
+
+
+def _valid_bulk_geometry(element: dict) -> bool:
+    kind = element.get("type")
+    if kind == "node":
+        return valid_gps(element.get("lat"), element.get("lon"))
+    if kind == "way":
+        geometry = element.get("geometry")
+        return isinstance(geometry, list) and bool(geometry) and all(
+            isinstance(point, dict) and valid_gps(point.get("lat"), point.get("lon"))
+            for point in geometry)
+    if kind == "relation":
+        members = element.get("members")
+        # Overpass does not expand geometry for relation references within a relation.
+        return isinstance(members, list) and all(
+            isinstance(member, dict) and (member.get("type") == "relation" or _valid_bulk_geometry(member))
+            for member in members)
+    return False
+
+
+def _bulk_results(data: dict, keys: list[str]) -> dict[str, list]:
+    if not isinstance(data, dict) or data.get("remark") or not isinstance(data.get("elements"), list):
+        raise ValueError("Incomplete Overpass response")
+    results = {}
+    group = []
+    for element in data["elements"]:
+        if not isinstance(element, dict):
+            raise ValueError("Invalid Overpass element")
+        kind = element.get("type")
+        tags = element.get("tags")
+        if kind == "count":
+            if (len(results) == len(keys) or not isinstance(tags, dict)
+                    or str(tags.get("total")) != str(len(group))):
+                raise ValueError("Invalid Overpass batch count")
+            results[keys[len(results)]] = group
+            group = []
+        elif (type(element.get("id")) is int and isinstance(tags, dict)
+              and all(isinstance(value, str) for value in tags.values())
+              and _valid_bulk_geometry(element)):
+            group.append(element)
+        else:
+            raise ValueError("Invalid Overpass element")
+    if group or len(results) != len(keys):
+        raise ValueError("Incomplete Overpass batch")
+    return results
+
+
 class Overpass:
     """Bounded sequential lookups. Store successful empty results as lists."""
 
@@ -362,10 +416,7 @@ class Overpass:
             return None, "live lookup budget unavailable"
         if self.requests:
             time.sleep(2)
-        lat, lon = gps
-        clauses = "".join(f"nwr(around:{radius},{lat},{lon}){tag};"
-                          for tag in SUBJECTS[kind][1])
-        query = f"[out:json][timeout:15][maxsize:16777216];({clauses});out geom;"
+        query = f"{QUERY_SETTINGS}({_overpass_selectors(gps, kind, radius)});out geom;"
         request = Request(ENDPOINT + "?" + urlencode({"data": query}),
                           headers={"User-Agent": USER_AGENT})
         self.requests += 1
@@ -382,6 +433,66 @@ class Overpass:
             return None, f"Overpass failure: {error}"
         self.entries = updated
         return self.entries[key], "live lookup"
+
+    def bulk_lookup(self, report: dict, journal: Path, request_budget: int,
+                    batch_size: int = BULK_BATCH_SIZE) -> list:
+        """Fill offline misses with an explicit total HTTP budget, including prior attempts."""
+        if not self.live or request_budget < 1 or not 1 <= batch_size <= BULK_BATCH_SIZE:
+            raise ValueError("Bulk lookup requires live mode, a positive budget and batches of 1–10")
+        if self.path.resolve() == journal.resolve():
+            raise ValueError("Bulk cache and journal must be separate files")
+        history = load_json(journal) if journal.exists() else []
+        if not isinstance(history, list):
+            raise ValueError("Invalid lookup journal")
+        if any(entry["state"] != "success" for entry in history):
+            raise ValueError("Lookup journal contains a failed or interrupted attempt")
+        for entry in history:
+            keys = entry["keys"] if "keys" in entry else [entry["key"]]
+            if any(not isinstance(self.entries.get(key), list) for key in keys):
+                raise ValueError("Lookup journal has successful keys missing from the cache")
+
+        pending = {}
+        for row in report["clips"]:
+            for lookup in row.get("lookups", []):
+                if lookup["status"] != "cache miss (offline)":
+                    continue
+                gps, kind, radius = row["gps"], row["subject"], lookup["radius_m"]
+                if not valid_gps(*gps) or type(radius) is not int or radius < 1:
+                    raise ValueError("Invalid bulk lookup coordinates or radius")
+                key = self.key(gps, kind, radius)
+                if not isinstance(self.entries.get(key), list):
+                    pending.setdefault(key, _overpass_selectors(gps, kind, radius))
+
+        batches = iter(pending)
+        while not self.blocked and len(history) < request_budget:
+            keys = list(islice(batches, batch_size))
+            if not keys:
+                break
+            query = QUERY_SETTINGS + "".join(
+                f"({pending[key]})->.k{i};.k{i} out geom;.k{i} out count;"
+                for i, key in enumerate(keys))
+            request = Request(ENDPOINT, data=urlencode({"data": query}).encode(),
+                              headers={"User-Agent": USER_AGENT})
+            if history:
+                time.sleep(max(0, BULK_PAUSE_SECONDS - (time.time() - history[-1]["finished"])))
+            entry = {"keys": keys, "state": "in-flight"}
+            history.append(entry)
+            atomic_json(journal, history)
+            self.requests += 1
+            try:
+                with urlopen(request, timeout=25) as response:
+                    results = _bulk_results(json.load(response), keys)
+                updated = {**self.entries, **results}
+                atomic_json(self.path, updated)
+            except (HTTPException, OSError, ValueError) as error:
+                self.blocked = True
+                entry.update(state="failed", error=str(error))
+            else:
+                self.entries = updated
+                entry.update(state="success", elements={key: len(results[key]) for key in keys})
+            entry["finished"] = time.time()
+            atomic_json(journal, history)
+        return history
 
 
 def enrich_metadata(generated: dict, review: dict, gps, lookup, locality: dict) -> dict:
@@ -587,24 +698,52 @@ def main() -> None:
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--dry-run", action="store_true", help="Preview without library writes (default).")
     modes.add_argument("--apply", action="store_true", help="Save eligible review metadata and export sidecars.")
+    modes.add_argument("--bulk-from-report", type=Path, metavar="REPORT",
+                       help="Explicitly fetch uncached keys from a saved offline report.")
     parser.add_argument("--limit", type=int, default=10)
     parser.add_argument("--offset", type=int, default=0, help="Skip this many candidates in the filtered queue.")
     parser.add_argument("--status", choices=("pending", "approved", "all"), default="all")
     parser.add_argument("--candidate", action="append", default=[], metavar="SOURCE:CLIP_ID")
     parser.add_argument("--cache", type=Path, help="Override the Overpass JSON cache path.")
     parser.add_argument("--live", action="store_true", help="Permit up to four live Overpass requests.")
+    parser.add_argument("--journal", type=Path, help="Bulk lookup journal path.")
+    parser.add_argument("--request-budget", type=int, help="Total bulk HTTP attempts, including journal history.")
+    parser.add_argument("--batch-size", type=int, help="Bulk keys per HTTP request (default 10).")
     args = parser.parse_args()
+    root = data_root()
+    protected = ("originals", "metadata", "exports", "previews", "covers", "platforms")
+    if args.bulk_from_report:
+        if args.live or not args.cache or not args.journal or args.request_budget is None:
+            parser.error("Bulk lookup requires --cache, --journal and --request-budget, without --live.")
+        paths = {args.bulk_from_report.resolve(), args.cache.resolve(), args.journal.resolve()}
+        if len(paths) != 3 or any(
+            path.is_relative_to((root / part).resolve())
+            for path in (args.cache.resolve(), args.journal.resolve()) for part in protected
+        ):
+            parser.error("Bulk report, cache and journal must be distinct, with outputs outside library data.")
+        try:
+            lookup = Overpass(args.cache, live=True)
+            history = lookup.bulk_lookup(
+                load_json(args.bulk_from_report), args.journal, args.request_budget,
+                BULK_BATCH_SIZE if args.batch_size is None else args.batch_size)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            parser.error(str(error))
+        print(json.dumps(dict(requests=lookup.requests, total_attempts=len(history),
+                              cache_keys=len(lookup.entries), blocked=lookup.blocked)))
+        if lookup.blocked:
+            parser.exit(1, f"Bulk lookup stopped: {history[-1]['error']}\n")
+        return
+    if any(value is not None for value in (args.journal, args.request_budget, args.batch_size)):
+        parser.error("--journal, --request-budget and --batch-size require --bulk-from-report.")
     if args.limit < 1:
         parser.error("--limit must be positive")
     if args.offset < 0:
         parser.error("--offset must be nonnegative")
     if args.live and not (args.apply or args.cache):
         parser.error("Live dry-run requires a separate --cache path outside the library.")
-    root = data_root()
     if args.live:
         default_cache = root / "metadata" / "geographic_lookup_cache.json"
         cache_path = (args.cache or default_cache).resolve()
-        protected = ("originals", "metadata", "exports", "previews", "covers", "platforms")
         if any(cache_path.is_relative_to((root / part).resolve()) for part in protected):
             if not (args.apply and cache_path == default_cache):
                 parser.error("Live lookups require a separate cache or the dedicated apply cache.")
