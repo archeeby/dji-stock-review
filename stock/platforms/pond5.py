@@ -93,6 +93,9 @@ def _validate_video(path, size, mtime_ns, inode):
 
 
 def publishing_row(record, keywords, price):
+    review = record["review"]
+    description = str(review["description"]).replace("Vl:ora", "Vlora")
+    record = dict(record, review=dict(review, description=description))
     row, filename, error = make_row(record, keywords)
     if error:
         return row, filename, error

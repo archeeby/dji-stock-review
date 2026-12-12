@@ -211,6 +211,19 @@ class PublishingTests(unittest.TestCase):
         self.assertTrue(self.publish.ready(batch, {}, self.publish.records()))
         self.assertTrue((self.publish.folder / export.name).samefile(export))
 
+    def test_pond5_csv_corrects_known_vlora_typo_without_editing_review(self):
+        key, export, review_path = self.add_clip("Vlora")
+        reviews = json.loads(review_path.read_text())
+        reviews[export.name]["description"] = "Aerial view of Vl:ora's coastline in Vlora."
+        save(review_path, reviews)
+        before = review_path.read_bytes()
+        batch = self.publish.prepare(1)
+        with self.publish.csv.open(newline="") as stream:
+            row, = csv.DictReader(stream)
+        self.assertEqual(row["Description"], "Aerial view of Vlora's coastline in Vlora.")
+        self.assertEqual(batch["entries"][key]["row"], row)
+        self.assertEqual(review_path.read_bytes(), before)
+
     def test_publishing_page_prepares_95_after_explicit_pilot_registration(self):
         for filename in POND5_PILOT:
             source, suffix = filename[:-4].rsplit("_auto_", 1)
