@@ -181,6 +181,8 @@ class Publishing:
                 continue
             row, filename, error = (special(record, clean_keywords(record["review"]["keywords"]), price)
                                     if special else make_row(self.platform, record, overrides))
+            if error and exclusions is not None and self.platform == "shutterstock":
+                exclusions[record["path"]] = error
             if error or not _filename(filename):
                 continue
             candidates.append((key, record, row, filename))
@@ -246,8 +248,10 @@ class Publishing:
                 # The manifest is committed first. Accept exact previous CSV rows
                 # so regeneration can resume after an interrupted CSV write.
                 expected = [legacy(row) for row in expected]
+            previous = batch.get("previous_csv_rows", []) if self.platform == "shutterstock" else []
             if (reader.fieldnames != list(expected[0]) or not rows
-                    or any(row not in expected for row in rows)
+                    or (any(row not in expected for row in rows)
+                        and (not isinstance(previous, list) or any(row not in previous for row in rows)))
                     or len({next(iter(row.values())) for row in rows}) != len(rows)):
                 raise ValueError("Publishing CSV has unexpected content")
 
@@ -280,6 +284,9 @@ class Publishing:
         if hasattr(self.adapter, "upgrade_csv_row") and any(tuple(entry["row"]) != columns
                                                            for entry in entries.values()):
             return False
+        validate = getattr(self.adapter, "valid_csv_row", None)
+        if validate and not all(validate(entry["row"]) for entry in entries.values()):
+            return False
         return (not self.changed_reviews(entries, records)
                 and all(self._verified(entry) for entry in entries.values())
                 and not self.media_issues([self.root / entry["source"] for entry in entries.values()]))
@@ -306,10 +313,22 @@ class Publishing:
             overrides = _read(self.root / "metadata" / "platform_category_overrides.json")
             if not isinstance(overrides, dict):
                 raise ValueError("Malformed platform category overrides")
-            for entry in batch["entries"].values():
-                entry["row"] = upgrade(entry["row"], entry["original_filename"], overrides.get(self.platform))
+            if self.platform == "shutterstock":
+                # Keep the exact pre-write rows until both files are consistent.
+                # Shutterstock changes values without changing the CSV header.
+                if self.csv.exists():
+                    with self.csv.open(encoding="utf-8", newline="") as stream:
+                        batch["previous_csv_rows"] = list(csv.DictReader(stream))
+                for entry in remaining.values():
+                    entry["row"] = upgrade(entry["row"], entry["original_filename"], overrides)
+            else:
+                for entry in batch["entries"].values():
+                    entry["row"] = upgrade(entry["row"], entry["original_filename"], overrides.get(self.platform))
             _save(self.manifest, batch)
             self._write_csv(remaining)
+            if self.platform == "shutterstock" and "previous_csv_rows" in batch:
+                del batch["previous_csv_rows"]
+                _save(self.manifest, batch)
 
     def _verified(self, entry):
         source = self.root / entry["source"]

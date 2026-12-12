@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -313,6 +314,84 @@ class PublishingTests(unittest.TestCase):
             adobe.regenerate_csv(batch["id"])
         self.assertEqual(adobe.csv.read_bytes(), original)
         self.assertEqual(adobe.batch(), batch)
+
+    def test_shutterstock_cli_and_publishing_share_category_validation(self):
+        key, export, review_path = self.add_clip("A")
+        reviews = json.loads(review_path.read_text())
+        reviews[export.name]["keywords"] += ", Albania, Croatia, Greece, resort, tourism, travel"
+        save(review_path, reviews)
+        shutterstock = Publishing(self.root, "shutterstock")
+
+        def run_cli():
+            return subprocess.run(
+                [sys.executable, "export_stock_platforms.py", "--root", str(self.root),
+                 "--platform", "shutterstock"],
+                check=True, capture_output=True, text=True, timeout=30,
+            )
+
+        run_cli()
+        with (shutterstock.folder.parent / "shutterstock.csv").open(newline="") as stream:
+            cli_row, = csv.DictReader(stream)
+        self.assertEqual(cli_row["Categories"], "Nature")
+        self.assertIn("Albania, Croatia, Greece", cli_row["Keywords"])
+        overrides = self.root / "metadata/platform_category_overrides.json"
+        save(overrides, {export.name: "Travel"})
+        self.assertIn("Unsupported Shutterstock video category: Travel", run_cli().stdout)
+        exclusions = {}
+        self.assertEqual(shutterstock.eligible(shutterstock.records(), {}, exclusions=exclusions), {})
+        self.assertIn("Unsupported Shutterstock video category: Travel", exclusions[export])
+        save(overrides, {})
+        batch = shutterstock.prepare(1)
+        self.assertEqual(batch["entries"][key]["row"], cli_row)
+        self.assertTrue(shutterstock.ready(batch, shutterstock.state(), shutterstock.records()))
+
+    def test_shutterstock_regenerates_both_legacy_category_orders_after_interruption(self):
+        a, export_a, review_a = self.add_clip("A")
+        b, export_b, review_b = self.add_clip("B")
+        shutterstock = Publishing(self.root, "shutterstock")
+        batch = shutterstock.prepare(2)
+        shutterstock.update_batch(batch["id"], "uploaded", [a])
+        legacy = shutterstock.batch()
+        for key, categories in ((a, "Nature, Travel"), (b, "Travel, Nature")):
+            legacy["entries"][key]["row"]["Categories"] = categories
+        save(shutterstock.manifest, legacy)
+        with shutterstock.csv.open("w", newline="") as stream:
+            rows = [entry["row"] for entry in legacy["entries"].values()]
+            writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
+            writer.writeheader()
+            writer.writerows(rows)
+
+        staged = [shutterstock.folder / export.name for export in (export_a, export_b)]
+        metadata = [shutterstock.ledger, review_a, review_b, shutterstock.folder / ".managed-files.json"]
+        before = ([path.stat() for path in [export_a, export_b, *staged]],
+                  [path.read_bytes() for path in metadata])
+        self.assertFalse(shutterstock.ready(legacy, shutterstock.state(), shutterstock.records()))
+        before_csv = shutterstock.csv.read_bytes()
+        overrides = self.root / "metadata/platform_category_overrides.json"
+        save(overrides, {export_b.name: ["Nature", "Parks/Outdoor"]})
+        with self.assertRaisesRegex(ValueError, "Unsupported Shutterstock video category: Parks/Outdoor"):
+            shutterstock.regenerate_csv(batch["id"])
+        self.assertEqual(shutterstock.batch(), legacy)
+        self.assertEqual(shutterstock.csv.read_bytes(), before_csv)
+        save(overrides, {})
+        with patch("stock.publications.write_csv", side_effect=OSError("interrupted Shutterstock CSV")):
+            with self.assertRaisesRegex(OSError, "interrupted"):
+                shutterstock.regenerate_csv(batch["id"])
+        self.assertEqual(shutterstock.csv.read_bytes(), before_csv)
+        with patch("stock.publications.apply_sync", side_effect=AssertionError("staging must not run")):
+            shutterstock.regenerate_csv(batch["id"])
+        self.assertEqual(shutterstock.batch(), batch)
+        with shutterstock.csv.open(newline="") as stream:
+            self.assertEqual(list(csv.DictReader(stream)), [entry["row"] for entry in batch["entries"].values()])
+        self.assertTrue(shutterstock.ready(batch, shutterstock.state(), shutterstock.records()))
+        save(overrides, {export_b.name: ["Buildings/Landmarks", "Nature"]})
+        shutterstock.regenerate_csv(batch["id"])
+        with shutterstock.csv.open(newline="") as stream:
+            self.assertEqual([row["Categories"] for row in csv.DictReader(stream)],
+                             ["Nature", "Buildings/Landmarks, Nature"])
+        self.assertTrue(shutterstock.ready(shutterstock.batch(), shutterstock.state(), shutterstock.records()))
+        self.assertEqual(before, ([path.stat() for path in [export_a, export_b, *staged]],
+                                  [path.read_bytes() for path in metadata]))
 
     def test_platform_media_duration_boundaries_and_bad_probes(self):
         self.probe.stop()
