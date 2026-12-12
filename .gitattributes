@@ -1,0 +1,3 @@
+# The publishing CSV golden files assert exact marketplace wire bytes.
+tests/fixtures/publishing-csv/*.csv -text
+tests/fixtures/publishing-csv/pond5.csv whitespace=cr-at-eol

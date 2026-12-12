@@ -11,6 +11,7 @@ from streamlit.testing.v1 import AppTest
 from stock.publications import POND5_PILOT, Publishing
 
 FIXTURE = Path(__file__).parent / "fixtures" / "dji" / "354022_DJI_0408.MP4"
+CSV_FIXTURES = Path(__file__).parent / "fixtures" / "publishing-csv"
 
 
 def save(path, data):
@@ -75,12 +76,6 @@ class PublishingTests(unittest.TestCase):
         [entry] = batch["entries"].values()
         staged = self.publish.folder / entry["filename"]
         self.assertTrue(staged.samefile(original_export))
-        with self.publish.csv.open(newline="") as stream:
-            [row] = list(csv.DictReader(stream))
-        self.assertEqual(row["OriginalFilename"], staged.name)
-        self.assertEqual(row["Price"], "12.50")
-        self.assertIn("Title", row)
-        self.assertNotIn("name", row)
         with self.assertRaisesRegex(ValueError, "current batch"):
             self.publish.prepare(1)
         self.publish.update_batch(batch["id"], "submitted", [a1])
@@ -88,6 +83,47 @@ class PublishingTests(unittest.TestCase):
         adobe = Publishing(self.root, "adobe")
         self.assertIn(a1, adobe.eligible(records, self.publish.state()))
         self.assertEqual(len(adobe.prepare(1)["entries"]), 1)
+
+    def test_publishing_csv_matches_marketplace_golden_files(self):
+        source = "Aerial_Coastline_Long_Source (2)"
+        key, export, review_path = self.add_clip(source)
+        reviews = json.loads(review_path.read_text())
+        reviews[export.name].update(
+            title="Vlorë Coast, at sunset",
+            description='A cove, called "the inlet".\nRocky hills behind it.',
+            keywords=", ".join(
+                ["Vlorë", "coast", "COAST", "aerial", "water", "hill", "sunset", "travel",
+                 "horizon", "Albania", "shore"] + [f"tag{i:02}" for i in range(1, 44)]
+            ),
+        )
+        save(review_path, reviews)
+        save(self.root / "metadata/location_details_cache.json", {
+            "40.2100,19.1200": {"city": "Vlorë", "region": "Vlorë County", "country": "Albania"},
+        })
+        _, short_export, short_review = self.add_clip("00_Too_Few_Keywords")
+        for platform, filename_column, minimum, options in (
+            ("adobe", "Filename", 7, {}),
+            ("pond5", "OriginalFilename", 10, {"price": "39"}),
+        ):
+            with self.subTest(platform=platform):
+                review = json.loads(short_review.read_text())
+                review[short_export.name]["keywords"] = ", ".join(f"short{i}" for i in range(minimum - 1))
+                save(short_review, review)
+                publishing = Publishing(self.root, platform)
+                batch = publishing.prepare(1, **options)
+                self.assertEqual(list(batch["entries"]), [key])
+                actual = publishing.csv.read_bytes()
+                self.assertEqual(actual, (CSV_FIXTURES / f"{platform}.csv").read_bytes())
+                with publishing.csv.open(encoding="utf-8", newline="") as stream:
+                    row, = csv.DictReader(stream)
+                self.assertEqual(row, batch["entries"][key]["row"])
+                staged, = publishing.folder.glob("*.mp4")
+                self.assertEqual(row[filename_column], staged.name)
+                self.assertTrue(staged.samefile(export))
+                review[short_export.name]["keywords"] += ", last keyword"
+                save(short_review, review)
+                eligible = publishing.eligible(publishing.records(), {}, batch)
+                self.assertEqual([entry["original_filename"] for entry in eligible.values()], [short_export.name])
 
     def test_restart_partial_confirmation_and_cancel_after_upload(self):
         a, export, _ = self.add_clip("A")
@@ -221,6 +257,7 @@ class PublishingTests(unittest.TestCase):
         with self.publish.csv.open(newline="") as stream:
             row, = csv.DictReader(stream)
         self.assertEqual(row["Description"], "Aerial view of Vlora's coastline in Vlora.")
+        self.assertNotIn("Price", row)
         self.assertEqual(batch["entries"][key]["row"], row)
         self.assertEqual(review_path.read_bytes(), before)
 
