@@ -30,8 +30,9 @@ def _show_batch_controls(publish):
     options = sorted({record["location"]["country"] for record in records.values()
                       if record["location"].get("country")})
     country = st.selectbox("Country", [None, *options], format_func=lambda value: value or "All countries")
+    exclusions = {}
     with st.spinner("Checking eligible clips…"):
-        counts = publish.counts(records, state, batch, country)
+        counts = publish.counts(records, state, batch, country, exclusions=exclusions)
     st.write(f"Library approved **{totals['approved']}** · Exported **{totals['exported']}** · "
              f"Eligible for a new batch **{counts['eligible']}**")
     st.caption("Recorded for this platform · " + " · ".join(
@@ -57,7 +58,9 @@ def _show_batch_controls(publish):
         _show_active(publish, state, batch, records)
     else:
         retry = st.checkbox("Prepare a retry batch of returned clips")
-        eligible = (len(publish.eligible(records, state, country=country, retry=True))
+        if retry:
+            exclusions.clear()
+        eligible = (len(publish.eligible(records, state, country=country, retry=True, exclusions=exclusions))
                     if retry else counts["eligible"])
         if retry:
             st.caption(f"Eligible returned clips · {eligible}")
@@ -68,6 +71,10 @@ def _show_batch_controls(publish):
         if st.button("Prepare batch", disabled=not eligible):
             publish.prepare(size, country=country, retry=retry, price=price)
             st.rerun()
+    if exclusions:
+        with st.expander(f"Excluded by video checks · {len(exclusions)}"):
+            for path, reason in exclusions.items():
+                st.text(f"{path.name} · {reason}")
 
     remaining = publish.remaining(batch, state) if batch else {}
     uploaded = [key for key, entry in platform_state.items()
@@ -95,6 +102,8 @@ def _show_batch_controls(publish):
 def _show_active(publish, state, batch, records):
     remaining = publish.remaining(batch, state)
     ready = publish.ready(batch, state, records)
+    issues = {} if ready else publish.media_issues(
+        [publish.root / entry["source"] for entry in remaining.values()])
     batch_id = batch["id"]
     st.subheader(f"Current batch · {len(remaining)} remaining of {len(batch['entries'])}")
     st.text(f"Folder  {publish.folder}")
@@ -108,11 +117,16 @@ def _show_active(publish, state, batch, records):
         if changed:
             st.warning("An approval or review changed. Record any successful uploads or submissions, "
                        "then cancel and prepare a fresh batch for the rest.")
+        elif issues:
+            st.warning("Some staged videos do not meet this platform's media requirements. "
+                       "The batch remains available for recording prior successful uploads.")
+            for path, reason in issues.items():
+                st.text(f"{path.name} · {reason}")
         else:
             st.warning("The batch needs repair or cleanup before use.")
         if unexpected := publish.unexpected_files(remaining):
             st.caption("Other files in the batch folder · " + ", ".join(unexpected))
-        if st.button("Resume staging or cleanup", disabled=changed):
+        if st.button("Resume staging or cleanup", disabled=changed or bool(issues)):
             publish.update_batch(batch_id, "resume")
             st.rerun()
     else:

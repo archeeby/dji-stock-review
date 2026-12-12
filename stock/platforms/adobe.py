@@ -1,7 +1,10 @@
 """Adobe Stock CSV adapter. No filesystem changes."""
 
 import hashlib
+from functools import lru_cache
 from pathlib import Path
+
+from stock.media import duration_issue, media_issues, probe_video
 
 PLATFORM = "adobe"
 PUBLISHING_NOTE = (
@@ -70,3 +73,13 @@ def upgrade_csv_row(row, original_filename, categories=None):
 
 def legacy_csv_row(row):
     return {**{field: row[field] for field in COLUMNS[:3]}, "Category": ""}
+
+
+@lru_cache(maxsize=2048)
+def _validate_video(path, size, mtime_ns, inode):
+    _, _, duration = probe_video(path)
+    return duration_issue(duration, 5, 60)
+
+
+def publication_media_issues(paths):
+    return media_issues(paths, _validate_video)

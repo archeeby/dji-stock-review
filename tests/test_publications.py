@@ -2,6 +2,7 @@ import csv
 import json
 from pathlib import Path
 import shutil
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -31,6 +32,9 @@ class PublishingTests(unittest.TestCase):
         self.probe = patch("stock.platforms.pond5._validate_video", return_value=None)
         self.probe.start()
         self.addCleanup(self.probe.stop)
+        self.adobe_probe = patch("stock.platforms.adobe._validate_video", return_value=None)
+        self.adobe_probe.start()
+        self.addCleanup(self.adobe_probe.stop)
         save(self.root / "metadata/location_details_cache.json", {
             "43.2100,17.1200": {"country": "Croatia"}, "40.2100,19.1200": {"country": "Albania"},
         })
@@ -309,6 +313,83 @@ class PublishingTests(unittest.TestCase):
             adobe.regenerate_csv(batch["id"])
         self.assertEqual(adobe.csv.read_bytes(), original)
         self.assertEqual(adobe.batch(), batch)
+
+    def test_platform_media_duration_boundaries_and_bad_probes(self):
+        self.probe.stop()
+        self.adobe_probe.stop()
+        samples = {
+            "A149": "4.971633", "AJustShort": "4.999999", "AExact": "5.000000",
+            "A150": "5.005000", "AMax": "60.000000", "ATooLong": "60.000001",
+            "AMissing": None, "AInvalid": "N/A", "ANonfinite": "NaN",
+        }
+        paths = {name: self.add_clip(name)[1] for name in samples}
+
+        def fake_probe(command, **kwargs):
+            name = Path(command[-1]).parent.name
+            duration = samples[name]
+            stream = {"codec_name": "h264", "avg_frame_rate": "30000/1001"}
+            if duration is not None:
+                stream["duration"] = duration
+            payload = {"streams": [stream], "format": {"format_name": "mov,mp4", "duration": "5.000000"}}
+            return subprocess.CompletedProcess(command, 0, stdout=json.dumps(payload).encode())
+
+        records = self.publish.records()
+        with patch("stock.media.subprocess.run", side_effect=fake_probe):
+            for platform in ("adobe", "pond5"):
+                with self.subTest(platform=platform):
+                    publishing = Publishing(self.root, platform)
+                    excluded = {}
+                    eligible = publishing.eligible(records, {}, exclusions=excluded)
+                    valid = {"AExact", "A150", "AMax"}
+                    self.assertEqual({entry["original_filename"] for entry in eligible.values()},
+                                     {paths[name].name for name in valid})
+                    for name in ("A149", "AJustShort", "ATooLong"):
+                        self.assertIn(f"{float(samples[name])} s", excluded[paths[name]])
+                    for name in ("AMissing", "AInvalid", "ANonfinite"):
+                        self.assertIn("Unable to verify", excluded[paths[name]])
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg tools required")
+    def test_real_149_and_150_frame_exports_stage_only_the_150_frame_file(self):
+        self.probe.stop()
+        self.adobe_probe.stop()
+        _, short, _ = self.add_clip("A149")
+        key, valid, _ = self.add_clip("A150")
+        for path, frames in ((short, 149), (valid, 150)):
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                            "testsrc2=size=128x72:rate=30000/1001", "-frames:v", str(frames),
+                            "-c:v", "libx264", str(path)], check=True)
+            sidecar_path = path.with_suffix(".mp4.source.json")
+            spec = json.loads(sidecar_path.read_text())
+            spec["end"] = 5
+            save(sidecar_path, spec)
+            review_path = self.root / "metadata/videos" / path.parent.name / "reviews.json"
+            reviews = json.loads(review_path.read_text())
+            reviews[path.name]["end"] = 5
+            save(review_path, reviews)
+        for platform, filename_column in (("adobe", "Filename"), ("pond5", "OriginalFilename")):
+            with self.subTest(platform=platform):
+                publishing = Publishing(self.root, platform)
+                batch = publishing.prepare(1)
+                self.assertEqual(list(batch["entries"]), [key])
+                staged, = publishing.folder.glob("*.mp4")
+                self.assertTrue(staged.samefile(valid))
+                with publishing.csv.open(newline="") as stream:
+                    row, = csv.DictReader(stream)
+                self.assertEqual(row[filename_column], staged.name)
+
+    def test_media_failure_in_active_batch_does_not_change_membership_or_status(self):
+        key, approved, _ = self.add_clip("Ashort")
+        publishing = Publishing(self.root, "adobe")
+        batch = publishing.prepare(1)
+        publishing.update_batch(batch["id"], "uploaded", [key])
+        before = (publishing.manifest.read_bytes(), publishing.ledger.read_bytes(), publishing.csv.read_bytes())
+        reason = "Video duration is 4.971633 s."
+        with patch("stock.platforms.adobe._validate_video", return_value=reason):
+            self.assertFalse(publishing.ready(batch, publishing.state(), publishing.records()))
+            self.assertEqual(publishing.media_issues([approved]), {approved: reason})
+        self.assertEqual((publishing.manifest.read_bytes(), publishing.ledger.read_bytes(),
+                          publishing.csv.read_bytes()), before)
+        self.assertTrue((publishing.folder / approved.name).samefile(approved))
 
     def test_publishing_page_prepares_95_after_explicit_pilot_registration(self):
         for filename in POND5_PILOT:

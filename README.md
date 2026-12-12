@@ -40,6 +40,8 @@ The five known Pond5 pilot clips can be registered through an explicit action th
 
 Adobe batches use the official five-column UTF-8 CSV template. The default category is Travel (21). To set a different numeric category for a specific clip, add its original export filename and category number under the `adobe` object in `metadata/platform_category_overrides.json` before preparing the batch. Set the Contributor Portal metadata language to match your titles and keywords. **Regenerate CSV** upgrades a previously prepared Adobe batch in place and preserves category numbers already saved in its manifest. [Adobe CSV requirements](https://helpx.adobe.com/stock/contributor/manage-your-portfolio/csv-requirements-content.html)
 
+Adobe and Pond5 Publishing check the exported video stream for the full 5–60-second duration range. Publishing shows measured exclusions and flags short clips in an existing batch while preserving its membership and recorded outcomes. A new Approved export that falls short is retried using the original frame timestamps inside its approved interval. If the interval has too few frames, adjust the trim in Review. Existing matching exports are reused and need a separate approved repair if their actual durations are too short.
+
 ## Platform status
 
 - macOS Apple Silicon: primary development environment; no automated clean-machine verification yet.

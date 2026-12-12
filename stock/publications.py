@@ -160,7 +160,11 @@ class Publishing:
             records[key] = record
         return records
 
-    def eligible(self, records, state, batch=None, *, country=None, retry=False, price=None):
+    def media_issues(self, paths):
+        validate = getattr(self.adapter, "publication_media_issues", None)
+        return validate(paths) if validate else {}
+
+    def eligible(self, records, state, batch=None, *, country=None, retry=False, price=None, exclusions=None):
         platform_state = state.get(self.platform, {})
         overrides = _read(self.root / "metadata" / "platform_category_overrides.json")
         if not isinstance(overrides, dict):
@@ -180,12 +184,12 @@ class Publishing:
             if error or not _filename(filename):
                 continue
             candidates.append((key, record, row, filename))
-        validate_media = getattr(self.adapter, "valid_publication_media", None)
-        paths = [record["path"] for _, record, _, _ in candidates]
-        accepted = validate_media(paths) if validate_media else set(paths)
+        issues = self.media_issues([record["path"] for _, record, _, _ in candidates])
+        if exclusions is not None:
+            exclusions.update(issues)
         found, names = {}, set()
         for key, record, row, filename in candidates:
-            if record["path"] not in accepted or filename.casefold() in names:
+            if record["path"] in issues or filename.casefold() in names:
                 continue
             names.add(filename.casefold())
             found[key] = dict(filename=filename, original_filename=record["filename"], row=row,
@@ -193,8 +197,8 @@ class Publishing:
                               identity=file_identity(record["path"]), review=_review_fingerprint(record))
         return found
 
-    def counts(self, records, state, batch=None, country=None):
-        return dict(eligible=len(self.eligible(records, state, batch, country=country)),
+    def counts(self, records, state, batch=None, country=None, *, exclusions=None):
+        return dict(eligible=len(self.eligible(records, state, batch, country=country, exclusions=exclusions)),
                     **Counter(row["status"] for row in state.get(self.platform, {}).values()))
 
     def prepare(self, count, *, country=None, retry=False, price=None):
@@ -276,7 +280,9 @@ class Publishing:
         if hasattr(self.adapter, "upgrade_csv_row") and any(tuple(entry["row"]) != columns
                                                            for entry in entries.values()):
             return False
-        return not self.changed_reviews(entries, records) and all(self._verified(entry) for entry in entries.values())
+        return (not self.changed_reviews(entries, records)
+                and all(self._verified(entry) for entry in entries.values())
+                and not self.media_issues([self.root / entry["source"] for entry in entries.values()]))
 
     def _write_csv(self, entries):
         write_csv(self.csv, [entry["row"] for entry in entries.values()],

@@ -6,7 +6,8 @@ import subprocess
 import sys
 from pathlib import Path
 from candidate_reviews import atomic_json, key_for, get_review, review_status
-from trim_bounds import valid_trim
+from stock.media import probe_video
+from trim_bounds import MIN_CLIP_SECONDS, valid_trim
 
 ROOT = data_root()
 WORK = ROOT / "metadata" / "videos"
@@ -98,23 +99,28 @@ def export(folder):
 
             temporary = output / (filename + ".partial.mp4")
             temporary.unlink(missing_ok=True)
-            command = [
-                "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-                "-i", str(source),
-                "-ss", str(start),
-                "-t", str(end - start),
+            ffmpeg = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
+            output_args = [
                 "-map", "0:v:0", "-an",
+                "-fps_mode", "passthrough",
                 "-c:v", "libx264", "-preset", "fast", "-crf", "17",
                 "-pix_fmt", "yuv420p",
                 str(temporary),
             ]
             try:
-                subprocess.run(command, check=True)
-                subprocess.run([
-                    "ffprobe", "-v", "error", "-show_entries",
-                    "format=duration", "-of", "default=noprint_wrappers=1:nokey=1",
-                    str(temporary)
-                ], check=True, capture_output=True)
+                subprocess.run([*ffmpeg, "-i", str(source), "-ss", str(start),
+                                "-t", str(end - start), *output_args], check=True)
+                _, _, duration = probe_video(temporary)
+                if duration < MIN_CLIP_SECONDS:
+                    # Trim in source PTS space before resetting timestamps. An
+                    # output-side duration cutoff can otherwise omit an in-range frame.
+                    select = f"trim=start={start}:end={end},setpts=PTS-STARTPTS"
+                    subprocess.run([*ffmpeg, "-copyts", "-start_at_zero", "-ss", str(start),
+                                    "-i", str(source), "-vf", select, *output_args], check=True)
+                    _, _, duration = probe_video(temporary)
+                    if duration < MIN_CLIP_SECONDS:
+                        raise ValueError(f"{filename} would export at {float(duration):.6f} s. "
+                                         "Adjust the approved trim to provide at least 5 seconds.")
                 temporary.replace(target)
                 atomic_json(manifest, dict(spec, metadata=current))
             finally:

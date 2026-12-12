@@ -1,6 +1,7 @@
 import csv
 from contextlib import contextmanager
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -91,6 +92,7 @@ class CandidateReviewTests(unittest.TestCase):
             commands.append(command)
             if command[0] == 'ffmpeg':
                 Path(command[-1]).write_bytes(b'fake export')
+            return subprocess.CompletedProcess(command, 0, stdout=b'{"streams":[{"duration":"8"}],"format":{}}')
         with patch.object(export_approved, 'WORK', self.work), patch.object(export_approved, 'ORIGINALS', self.root / 'originals'), patch.object(export_approved, 'DEST', self.root / 'exports'), patch.object(export_approved.subprocess, 'run', side_effect=fake_run):
             export_approved.export('source')
         output = self.root / 'exports/source'
@@ -621,6 +623,7 @@ class CandidateReviewTests(unittest.TestCase):
             commands.append(command)
             if command[0] == 'ffmpeg':
                 Path(command[-1]).write_bytes(b'fake export')
+            return subprocess.CompletedProcess(command, 0, stdout=b'{"streams":[{"duration":"8"}],"format":{}}')
         with patch.object(export_approved, 'WORK', self.work), patch.object(
                 export_approved, 'ORIGINALS', self.root / 'originals'), patch.object(
                 export_approved, 'DEST', self.root / 'exports/approved'), patch.object(

@@ -54,7 +54,7 @@ class ApprovedExportLifecycleTests(unittest.TestCase):
         self.calls.append(command)
         if command[0] == "ffmpeg":
             Path(command[-1]).write_bytes(b"encoded output")
-        return subprocess.CompletedProcess(command, 0, stdout=b"")
+        return subprocess.CompletedProcess(command, 0, stdout=b'{"streams":[{"duration":"5"}],"format":{}}')
 
     def export(self, runner=None):
         with (patch.object(export_approved, "WORK", self.work),
