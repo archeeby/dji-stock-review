@@ -85,16 +85,34 @@ class StockPlatformContractTests(unittest.TestCase):
 
     def test_shutterstock_override_validation_and_precedence(self):
         filename = self.record["filename"]
-        for invalid in ([], ["Nature", "Travel", "Other"], [""], 42):
+        for invalid in ([], ["Nature", "Travel", "Other"], [""], 42, "Travel",
+                        "Parks/Outdoor", ["Nature", "Nature"], "Abstract"):
             with self.subTest(override=invalid):
                 row, _, reason = make_row("shutterstock", self.record,
                                           {filename: invalid})
                 self.assertIsNone(row)
-                self.assertEqual(reason, "invalid category override")
+                self.assertIn("Shutterstock", reason)
         row, _, reason = make_row("shutterstock", self.record,
-                                  {filename: ["Sports", "Travel"]})
+                                  {filename: ["Sports/Recreation", "Nature"]})
         self.assertIsNone(reason)
-        self.assertEqual(row["Categories"], "Sports, Travel")
+        self.assertEqual(row["Categories"], "Sports/Recreation, Nature")
+
+    def test_shutterstock_does_not_score_destinations_or_outdoor_terms(self):
+        for title in ("Forest landscape at a resort", "Beach vacation"):
+            with self.subTest(title=title):
+                record = dict(self.record, review={
+                    "title": title,
+                    "description": "A holiday destination in Croatia.",
+                    "keywords": "Albania, Croatia, Greece, tourism, travel, park, hiking",
+                })
+                row, _, reason = make_row("shutterstock", record)
+                self.assertIsNone(reason)
+                self.assertEqual(row["Categories"], "Nature")
+                self.assertTrue(row["Keywords"].startswith("Albania, Croatia, Greece"))
+                record["review"]["title"] = "Mediterranean destination"
+                row, _, reason = make_row("shutterstock", record)
+                self.assertIsNone(row)
+                self.assertIn("no category suggestion", reason)
 
     def test_shutterstock_requires_category_or_manual_override(self):
         record = dict(self.record)
@@ -107,9 +125,9 @@ class StockPlatformContractTests(unittest.TestCase):
         self.assertIsNone(row)
         self.assertIn("no category suggestion", reason)
         row, _, reason = make_row("shutterstock", record,
-                                  {record["filename"]: "Abstract"})
+                                  {record["filename"]: "Backgrounds/Textures"})
         self.assertIsNone(reason)
-        self.assertEqual(row["Categories"], "Abstract")
+        self.assertEqual(row["Categories"], "Backgrounds/Textures")
 
 
 if __name__ == "__main__":

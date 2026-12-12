@@ -72,7 +72,7 @@ def _show_batch_controls(publish):
             publish.prepare(size, country=country, retry=retry, price=price)
             st.rerun()
     if exclusions:
-        with st.expander(f"Excluded by video checks · {len(exclusions)}"):
+        with st.expander(f"Excluded clips · {len(exclusions)}"):
             for path, reason in exclusions.items():
                 st.text(f"{path.name} · {reason}")
 
