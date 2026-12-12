@@ -30,6 +30,14 @@ See [setup](docs/setup.md) for prerequisites, Ollama models, and verified vs. un
 
 The application uses `~/workspace/DroneStock` as its data workspace and `~/workspace/DroneStock/dji-stock-review` as its Git repository. The default data root is the repository’s parent directory; set `DJI_STOCK_ROOT` to an absolute path for a separate workspace. Script execution is relative to the repository, independent of the current working directory.
 
+## Publishing
+
+Open **Publishing** in Streamlit and choose a platform, optional country, and batch size. Each platform has one active batch under `platforms/<platform>/publishing-batch/`. Its CSV maps to hard links to the current Approved exports. Existing platform upload folders stay separate. Open the batch folder in Finder on macOS and use the marketplace's manual upload workflow.
+
+Select only the files that succeeded. **Mark as uploaded** records receipt and keeps the files staged. **Mark as submitted & clean** records submission for review and removes only those staged links. Unconfirmed files remain in the batch. **Cancel batch** clears the managed staging and preserves all confirmed statuses, including uploads that can be marked submitted later. Use **Update moderation status** to record outcomes and the explicit retry option to prepare returned clips. The ledger lives in `metadata/publications.json`.
+
+The five known Pond5 pilot clips can be registered through an explicit action that verifies local filenames and records their marketplace IDs as submitted. The optional Pond5 price uses the CSV's USD field. The submission limit shown is advisory. Local technical checks and prior submission do not establish Pond5 moderation or acceptance of non-native MP4 or 2720×1530 footage. [Pond5 CSV guidance](https://contributor.pond5.com/getting-started/preparing-your-files/) · [Pond5 footage requirements](https://contributor.pond5.com/getting-started/preparing-your-files-2/footage/)
+
 ## Platform status
 
 - macOS Apple Silicon: primary development environment; no automated clean-machine verification yet.

@@ -12,6 +12,23 @@ from pathlib import Path
 ROOT = data_root()
 
 
+def write_csv(path, rows):
+    """Atomically publish a nonempty set of platform rows."""
+    from tempfile import NamedTemporaryFile
+
+    with NamedTemporaryFile(mode="w", encoding="utf-8", newline="", prefix=f".{path.name}-",
+                            suffix=".tmp", dir=path.parent, delete=False) as handle:
+        temporary = Path(handle.name)
+        try:
+            writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+            writer.writeheader()
+            writer.writerows(rows)
+            handle.close()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
 def main():
     from stock.records import (
         load_records as load_stock_records,
@@ -93,19 +110,7 @@ def main():
         csv_path = target / (platform + '.csv')
 
         if rows:
-            tmp = csv_path.with_suffix('.csv.tmp')
-
-            with tmp.open(
-                'w', encoding='utf-8', newline=''
-            ) as handle:
-                writer = csv.DictWriter(
-                    handle,
-                    fieldnames=list(rows[0]),
-                )
-                writer.writeheader()
-                writer.writerows(rows)
-
-            tmp.replace(csv_path)
+            write_csv(csv_path, rows)
 
         elif csv_path.exists():
             csv_path.unlink()

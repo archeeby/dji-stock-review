@@ -6,6 +6,7 @@ No video conversion, AI analysis or metadata modification.
 from workspace_paths import relocated_source
 
 import json
+from functools import lru_cache
 from pathlib import Path
 from resolve_location import get_gps
 
@@ -40,13 +41,19 @@ def get_source_date(video):
         return ''
 
 
-def load_records(root):
+@lru_cache(maxsize=1024)
+def _source_gps(video, source_mtime, source_size, enrichment_mtime):
+    return get_gps(video)
+
+
+def load_records(root, *, include_created=True):
     base = root / 'exports' / 'approved'
     location_cache = read_json(
         root / 'metadata' / 'location_details_cache.json', {}
     )
     if not isinstance(location_cache, dict):
         location_cache = {}
+    locations = {}
     for folder in sorted(base.iterdir() if base.exists() else []):
         if not folder.is_dir():
             continue
@@ -75,23 +82,25 @@ def load_records(root):
                 print(f'SKIP incomplete metadata: {mp4}')
                 continue
             source_video = relocated_source(str(manifest.get('source', '')), root)
-            location = {}
-
-            if source_video.is_file():
+            if source_video not in locations and source_video.is_file():
                 try:
-                    gps = get_gps(source_video)
+                    stat = source_video.stat()
+                    enrichment = root / 'metadata' / 'source_enrichment' / (source_video.stem + '.json')
+                    gps = _source_gps(source_video, stat.st_mtime_ns, stat.st_size,
+                                      enrichment.stat().st_mtime_ns if enrichment.is_file() else None)
                     if gps:
                         key = f'{gps[0]:.4f},{gps[1]:.4f}'
-                        location = location_cache.get(key, {})
+                        locations[source_video] = location_cache.get(key, {})
                 except Exception as exc:
                     print(f'WARNING location lookup: {source_video.name}: {exc}')
 
+            location = locations.get(source_video, {})
             yield {
                 'path': mp4,
                 'filename': filename,
                 'review': review,
                 'source': source_video,
-                'created': get_source_date(source_video),
+                'created': get_source_date(source_video) if include_created else '',
                 'location': location if isinstance(location, dict) else {},
             }
 

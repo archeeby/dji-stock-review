@@ -14,6 +14,13 @@ ROOT = data_root()
 WORK = ROOT / "metadata" / "videos"
 
 st.set_page_config(page_title="DJI Stock Review v2", layout="wide", initial_sidebar_state="collapsed")
+if st.radio("Page", ("Review", "Publishing"), horizontal=True, key="publish-page",
+            label_visibility="collapsed") == "Publishing":
+    from stock.publishing_page import show_publishing
+
+    show_publishing(ROOT)
+    st.stop()
+
 st.markdown("""<style>
 /* Laptop-first: retain readable controls while removing Streamlit's default gaps. */
 .block-container {max-width:100% !important;padding:3.6rem 0.85rem 1.2rem !important}

@@ -1,0 +1,138 @@
+"""Streamlit controls for local marketplace publishing batches."""
+
+import subprocess
+import sys
+
+import streamlit as st
+
+from library_stats import get_library_stats
+from stock.platforms import ADAPTERS
+from stock.publications import MODERATION, POND5_PILOT, STATUSES, Publishing
+
+
+def show_publishing(root):
+    st.header("Publishing")
+    platform = st.selectbox("Platform", list(ADAPTERS),
+                            format_func=lambda key: getattr(ADAPTERS[key], "LABEL", key.title()))
+    try:
+        publish = Publishing(root, platform)
+        _show_batch_controls(publish)
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        st.error(str(error))
+
+
+def _show_batch_controls(publish):
+    state = publish.state()
+    batch = publish.batch()
+    with st.spinner("Reading approved exports…"):
+        records = publish.records()
+    totals, _ = get_library_stats()
+    options = sorted({record["location"]["country"] for record in records.values()
+                      if record["location"].get("country")})
+    country = st.selectbox("Country", [None, *options], format_func=lambda value: value or "All countries")
+    with st.spinner("Checking eligible clips…"):
+        counts = publish.counts(records, state, batch, country)
+    st.write(f"Library approved **{totals['approved']}** · Exported **{totals['exported']}** · "
+             f"Eligible for a new batch **{counts['eligible']}**")
+    st.caption("Recorded for this platform · " + " · ".join(
+        f"{status.title()} {counts.get(status, 0)}" for status in STATUSES))
+
+    if limit := getattr(publish.adapter, "SUBMISSION_LIMIT", None):
+        st.caption(f"Advisory limit · {limit}. Check your marketplace dashboard for live availability.")
+    if note := getattr(publish.adapter, "PUBLISHING_NOTE", None):
+        st.caption(note)
+
+    platform_state = state.get(publish.platform, {})
+    if publish.platform == "pond5" and not set(POND5_PILOT.values()) <= {
+        row.get("item_id") for row in platform_state.values()
+    }:
+        with st.expander("Register the five previously submitted Pond5 pilot clips"):
+            for name, item_id in POND5_PILOT.items():
+                st.text(f"{name} · {item_id}")
+            if st.button("Record these five as submitted"):
+                publish.register_pond5_pilot()
+                st.rerun()
+
+    if batch:
+        _show_active(publish, state, batch, records)
+    else:
+        retry = st.checkbox("Prepare a retry batch of returned clips")
+        eligible = (len(publish.eligible(records, state, country=country, retry=True))
+                    if retry else counts["eligible"])
+        if retry:
+            st.caption(f"Eligible returned clips · {eligible}")
+        size = st.number_input("Batch size", min_value=1, max_value=max(eligible, 1),
+                               value=min(10, max(eligible, 1)), step=1)
+        price_label = getattr(publish.adapter, "PRICE_LABEL", None)
+        price = st.text_input(f"{price_label} · optional") if price_label else None
+        if st.button("Prepare batch", disabled=not eligible):
+            publish.prepare(size, country=country, retry=retry, price=price)
+            st.rerun()
+
+    remaining = publish.remaining(batch, state) if batch else {}
+    uploaded = [key for key, entry in platform_state.items()
+                if entry["status"] == "uploaded" and key not in remaining]
+    if uploaded:
+        with st.expander("Confirm submission of previously uploaded clips"):
+            keys = st.multiselect("Successfully submitted clips", uploaded,
+                                  format_func=lambda key: platform_state[key]["filename"])
+            if st.button("Record submission", disabled=not keys):
+                publish.submit_uploaded(keys)
+                st.rerun()
+    moderatable = {key: entry for key, entry in platform_state.items()
+                   if entry["status"] in ("submitted", *MODERATION) and key not in remaining}
+    if moderatable:
+        with st.expander("Update moderation status"):
+            key = st.selectbox("Clip", list(moderatable),
+                               format_func=lambda key: f"{moderatable[key]['filename']} · "
+                                                       f"{moderatable[key]['status']}")
+            status = st.selectbox("Moderation outcome", MODERATION, format_func=str.title)
+            if st.button("Save moderation status"):
+                publish.moderate(key, status)
+                st.rerun()
+
+
+def _show_active(publish, state, batch, records):
+    remaining = publish.remaining(batch, state)
+    ready = publish.ready(batch, state, records)
+    batch_id = batch["id"]
+    st.subheader(f"Current batch · {len(remaining)} remaining of {len(batch['entries'])}")
+    st.text(f"Folder  {publish.folder}")
+    st.text(f"CSV     {publish.csv}")
+    if not ready:
+        changed = publish.changed_reviews(remaining, records)
+        if changed:
+            st.warning("An approval or review changed. Record any successful uploads or submissions, "
+                       "then cancel and prepare a fresh batch for the rest.")
+        else:
+            st.warning("The batch needs repair or cleanup before use.")
+        if unexpected := publish.unexpected_files(remaining):
+            st.caption("Other files in the batch folder · " + ", ".join(unexpected))
+        if st.button("Resume staging or cleanup", disabled=changed):
+            publish.update_batch(batch_id, "resume")
+            st.rerun()
+    else:
+        if st.button("Open folder in Finder", disabled=sys.platform != "darwin"):
+            result = subprocess.run(["open", str(publish.folder)], capture_output=True, text=True)
+            if result.returncode:
+                st.error(result.stderr.strip() or "Finder could not open this folder")
+    confirmable = {key: entry for key, entry in remaining.items() if publish.staged(entry)}
+    if confirmable:
+        states = state.get(publish.platform, {})
+        confirmed = st.multiselect(
+            "Select files that succeeded on the marketplace",
+            list(confirmable),
+            format_func=lambda key: f"{remaining[key]['filename']} · "
+                                    f"{states.get(key, {}).get('status', 'prepared')}",
+            key=f"confirmed-{batch_id}-{len(remaining)}",
+        )
+        uploaded = any(states.get(key, {}).get("status") != "uploaded" for key in confirmed)
+        if st.button("Mark as uploaded", disabled=not uploaded):
+            publish.update_batch(batch_id, "uploaded", confirmed)
+            st.rerun()
+        if st.button("Mark as submitted & clean", disabled=not confirmed):
+            publish.update_batch(batch_id, "submitted", confirmed)
+            st.rerun()
+    if not batch["cancelled"] and st.button("Cancel batch"):
+        publish.update_batch(batch_id, "cancel")
+        st.rerun()

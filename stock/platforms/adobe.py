@@ -4,6 +4,7 @@ import hashlib
 from pathlib import Path
 
 PLATFORM = "adobe"
+PUBLISHING_NOTE = "Review the Adobe Stock category manually. The adapter leaves Category blank."
 
 COLUMNS = ("Filename", "Title", "Keywords", "Category")
 
