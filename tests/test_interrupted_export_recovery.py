@@ -137,8 +137,11 @@ class InterruptedExportRecoveryTests(unittest.TestCase):
         old_manifest = self.manifest.read_bytes()
         reviews_path.write_text(json.dumps({self.key: {"status": "approved", "start": 1.17, "end": 6.17}}))
         manual_review = reviews_path.read_bytes()
-        with self.assertRaisesRegex(ValueError, "4.971633 s.*Adjust the approved trim"):
-            self.run_export(subprocess.run)
+        selected_pts.clear()
+        with self.assertRaisesRegex(ValueError, "would export at 4\\.97\\d+ s.*Adjust the approved trim"):
+            self.run_export(trace_selection)
+        self.assertEqual(selected_pts, [i * 1001 for i in range(300) if 35100 <= i * 1001 < 185100])
+        self.assertEqual(len(selected_pts), 149)
         self.assertEqual(reviews_path.read_bytes(), manual_review)
         self.assertEqual(self.target.read_bytes(), old_export)
         self.assertEqual(self.manifest.read_bytes(), old_manifest)
