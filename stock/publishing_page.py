@@ -99,6 +99,10 @@ def _show_active(publish, state, batch, records):
     st.subheader(f"Current batch · {len(remaining)} remaining of {len(batch['entries'])}")
     st.text(f"Folder  {publish.folder}")
     st.text(f"CSV     {publish.csv}")
+    if (remaining and hasattr(publish.adapter, "upgrade_csv_row")
+            and st.button("Regenerate CSV", disabled=publish.changed_reviews(remaining, records))):
+        publish.regenerate_csv(batch_id)
+        st.rerun()
     if not ready:
         changed = publish.changed_reviews(remaining, records)
         if changed:

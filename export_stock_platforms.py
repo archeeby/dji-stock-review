@@ -12,7 +12,7 @@ from pathlib import Path
 ROOT = data_root()
 
 
-def write_csv(path, rows):
+def write_csv(path, rows, *, lineterminator="\r\n"):
     """Atomically publish a nonempty set of platform rows."""
     from tempfile import NamedTemporaryFile
 
@@ -20,7 +20,7 @@ def write_csv(path, rows):
                             suffix=".tmp", dir=path.parent, delete=False) as handle:
         temporary = Path(handle.name)
         try:
-            writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+            writer = csv.DictWriter(handle, fieldnames=list(rows[0]), lineterminator=lineterminator)
             writer.writeheader()
             writer.writerows(rows)
             handle.close()
@@ -35,6 +35,7 @@ def main():
         read_json,
     )
     from stock.platforms import (
+        ADAPTERS,
         PLATFORMS as STOCK_PLATFORMS,
         make_row as make_stock_row,
     )
@@ -110,7 +111,8 @@ def main():
         csv_path = target / (platform + '.csv')
 
         if rows:
-            write_csv(csv_path, rows)
+            write_csv(csv_path, rows,
+                      lineterminator=getattr(ADAPTERS[platform], "CSV_LINETERMINATOR", "\r\n"))
 
         elif csv_path.exists():
             csv_path.unlink()

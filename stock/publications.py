@@ -237,6 +237,11 @@ class Publishing:
                 reader = csv.DictReader(stream)
                 rows = list(reader)
             expected = [entry["row"] for entry in all_entries.values()]
+            legacy = getattr(self.adapter, "legacy_csv_row", None)
+            if legacy and reader.fieldnames != list(expected[0]):
+                # The manifest is committed first. Accept exact previous CSV rows
+                # so regeneration can resume after an interrupted CSV write.
+                expected = [legacy(row) for row in expected]
             if (reader.fieldnames != list(expected[0]) or not rows
                     or any(row not in expected for row in rows)
                     or len({next(iter(row.values())) for row in rows}) != len(rows)):
@@ -267,7 +272,38 @@ class Publishing:
         with self.csv.open(encoding="utf-8", newline="") as stream:
             if list(csv.DictReader(stream)) != [entry["row"] for entry in entries.values()]:
                 return False
+        columns = getattr(self.adapter, "COLUMNS", ())
+        if hasattr(self.adapter, "upgrade_csv_row") and any(tuple(entry["row"]) != columns
+                                                           for entry in entries.values()):
+            return False
         return not self.changed_reviews(entries, records) and all(self._verified(entry) for entry in entries.values())
+
+    def _write_csv(self, entries):
+        write_csv(self.csv, [entry["row"] for entry in entries.values()],
+                  lineterminator=getattr(self.adapter, "CSV_LINETERMINATOR", "\r\n"))
+
+    def regenerate_csv(self, batch_id):
+        """Upgrade active adapter rows and CSV without running staging or updating the ledger."""
+        upgrade = getattr(self.adapter, "upgrade_csv_row", None)
+        if upgrade is None:
+            raise ValueError("This platform does not support in-place CSV regeneration")
+        with review_lock(self.ledger):
+            batch, state = self.batch(), self.state()
+            if not batch or batch["id"] != batch_id or batch["cancelled"]:
+                raise ValueError("The active batch changed")
+            remaining = self.remaining(batch, state)
+            if (not remaining or self.unexpected_files(remaining)
+                    or not all(self._verified(entry) for entry in remaining.values())
+                    or self.changed_reviews(remaining, self.records())):
+                raise ValueError("Verify the current approved exports and staged links before regenerating")
+            self._check_artifacts(batch)
+            overrides = _read(self.root / "metadata" / "platform_category_overrides.json")
+            if not isinstance(overrides, dict):
+                raise ValueError("Malformed platform category overrides")
+            for entry in batch["entries"].values():
+                entry["row"] = upgrade(entry["row"], entry["original_filename"], overrides.get(self.platform))
+            _save(self.manifest, batch)
+            self._write_csv(remaining)
 
     def _verified(self, entry):
         source = self.root / entry["source"]
@@ -295,7 +331,7 @@ class Publishing:
                     raise ValueError(f"Unexpected staging symlink: {destination.name}")
                 expected[entry["filename"]] = source
             apply_sync(self.folder, expected)
-            write_csv(self.csv, [entry["row"] for entry in remaining.values()])
+            self._write_csv(remaining)
         else:
             self.csv.unlink(missing_ok=True)
             (self.folder / REGISTRY_NAME).unlink(missing_ok=True)

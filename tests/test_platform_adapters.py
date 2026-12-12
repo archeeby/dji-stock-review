@@ -39,6 +39,7 @@ class PlatformAdapterTests(unittest.TestCase):
                 "Title",
                 "Keywords",
                 "Category",
+                "Releases",
             },
             "shutterstock": {
                 "Filename",

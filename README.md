@@ -38,6 +38,8 @@ Select only the files that succeeded. **Mark as uploaded** records receipt and k
 
 The five known Pond5 pilot clips can be registered through an explicit action that verifies local filenames and records their marketplace IDs as submitted. The optional Pond5 price uses the CSV's USD field. The submission limit shown is advisory. Local technical checks and prior submission do not establish Pond5 moderation or acceptance of non-native MP4 or 2720×1530 footage. [Pond5 CSV guidance](https://contributor.pond5.com/getting-started/preparing-your-files/) · [Pond5 footage requirements](https://contributor.pond5.com/getting-started/preparing-your-files-2/footage/)
 
+Adobe batches use the official five-column UTF-8 CSV template. The default category is Travel (21). To set a different numeric category for a specific clip, add its original export filename and category number under the `adobe` object in `metadata/platform_category_overrides.json` before preparing the batch. Set the Contributor Portal metadata language to match your titles and keywords. **Regenerate CSV** upgrades a previously prepared Adobe batch in place and preserves category numbers already saved in its manifest. [Adobe CSV requirements](https://helpx.adobe.com/stock/contributor/manage-your-portfolio/csv-requirements-content.html)
+
 ## Platform status
 
 - macOS Apple Silicon: primary development environment; no automated clean-machine verification yet.

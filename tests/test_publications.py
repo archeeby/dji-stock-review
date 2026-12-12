@@ -224,6 +224,55 @@ class PublishingTests(unittest.TestCase):
         self.assertEqual(batch["entries"][key]["row"], row)
         self.assertEqual(review_path.read_bytes(), before)
 
+    def test_adobe_regenerates_legacy_csv_after_interruption_without_touching_links(self):
+        key, export, review_path = self.add_clip("Vlorë")
+        adobe = Publishing(self.root, "adobe")
+        batch = adobe.prepare(1)
+        adobe.update_batch(batch["id"], "uploaded", [key])
+        latest = adobe.batch()
+        entry = latest["entries"][key]
+        self.assertTrue(adobe.csv.read_bytes().startswith(b"Filename,Title,Keywords,Category,Releases\n"))
+        row = dict(entry["row"])
+        row.pop("Releases")
+        row["Category"] = ""
+        entry["row"] = row
+        save(adobe.manifest, latest)
+        with adobe.csv.open("w", encoding="utf-8", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=list(row))
+            writer.writeheader()
+            writer.writerow(row)
+        before_csv = adobe.csv.read_bytes()
+        staged = adobe.folder / entry["filename"]
+        before = (staged.stat(), export.stat(), adobe.ledger.read_bytes(), review_path.read_bytes(),
+                  (adobe.folder / ".managed-files.json").read_bytes())
+        self.assertFalse(adobe.ready(adobe.batch(), adobe.state(), adobe.records()))
+        with patch("stock.publications.write_csv", side_effect=OSError("interrupted Adobe CSV")):
+            with self.assertRaisesRegex(OSError, "interrupted"):
+                adobe.regenerate_csv(batch["id"])
+        self.assertEqual(adobe.csv.read_bytes(), before_csv)
+        with patch("stock.publications.apply_sync", side_effect=AssertionError("staging must not run")):
+            adobe.regenerate_csv(batch["id"])
+        self.assertEqual(adobe.batch(), batch)
+        self.assertTrue(adobe.ready(batch, adobe.state(), adobe.records()))
+        data = adobe.csv.read_bytes()
+        self.assertIn("Vlorë".encode(), data)
+        self.assertNotIn(b"\r", data)
+        self.assertTrue(staged.samefile(export))
+        after = (staged.stat(), export.stat(), adobe.ledger.read_bytes(), review_path.read_bytes(),
+                 (adobe.folder / ".managed-files.json").read_bytes())
+        self.assertEqual(after, before)
+
+    def test_adobe_regeneration_refuses_unrelated_csv(self):
+        self.add_clip("A")
+        adobe = Publishing(self.root, "adobe")
+        batch = adobe.prepare(1)
+        adobe.csv.write_text("Filename,Title,Keywords\nother.mp4,Other,Landscape\n")
+        original = adobe.csv.read_bytes()
+        with self.assertRaisesRegex(ValueError, "unexpected content"):
+            adobe.regenerate_csv(batch["id"])
+        self.assertEqual(adobe.csv.read_bytes(), original)
+        self.assertEqual(adobe.batch(), batch)
+
     def test_publishing_page_prepares_95_after_explicit_pilot_registration(self):
         for filename in POND5_PILOT:
             source, suffix = filename[:-4].rsplit("_auto_", 1)
