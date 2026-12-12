@@ -146,6 +146,8 @@ def load_registry_v2(upload_dir):
 
 def save_registry_v2(upload_dir, identities):
     """Atomically save version 2 registry."""
+    from tempfile import NamedTemporaryFile
+
     upload_dir = Path(upload_dir)
     upload_dir.mkdir(parents=True, exist_ok=True)
 
@@ -166,27 +168,23 @@ def save_registry_v2(upload_dir, identities):
             raise ValueError(f"Invalid registry entry: {name!r}")
 
     path = upload_dir / REGISTRY_NAME
-    temporary = upload_dir / (REGISTRY_NAME + ".tmp")
-
-    if temporary.exists():
-        raise FileExistsError(f"Temporary registry exists: {temporary}")
-
     payload = {
         "version": 2,
         "files": dict(sorted(identities.items())),
     }
 
-    try:
-        with temporary.open("x", encoding="utf-8") as handle:
+    with NamedTemporaryFile(mode="w", encoding="utf-8", prefix=f".{path.name}-",
+                            suffix=".tmp", dir=upload_dir, delete=False) as handle:
+        temporary = Path(handle.name)
+        try:
             json.dump(payload, handle, indent=2)
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
-
-        os.replace(temporary, path)
-    finally:
-        if temporary.exists():
-            temporary.unlink()
+            handle.close()
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 def remove_verified_managed_file(upload_dir, filename, identity):

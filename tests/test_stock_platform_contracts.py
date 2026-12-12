@@ -59,6 +59,20 @@ class StockPlatformContractTests(unittest.TestCase):
         self.assertTrue(a.endswith(".mp4"))
         self.assertNotEqual(a, adobe.destination_name(other))
 
+    def test_adobe_requires_numeric_category_and_preserves_keyword_order(self):
+        row, filename, reason = make_row("adobe", self.record)
+        self.assertIsNone(reason)
+        self.assertEqual(list(row), ["Filename", "Title", "Keywords", "Category", "Releases"])
+        self.assertEqual(row["Filename"], filename)
+        self.assertEqual(row["Category"], "21")
+        self.assertEqual(row["Releases"], "")
+        self.assertEqual(row["Keywords"], self.record["review"]["keywords"])
+        categories = {"adobe": {self.record["filename"]: 11}}
+        self.assertEqual(make_row("adobe", self.record, categories)[0]["Category"], "11")
+        categories["adobe"][self.record["filename"]] = "Travel"
+        with self.assertRaisesRegex(ValueError, "Invalid Adobe category"):
+            make_row("adobe", self.record, categories)
+
     def test_pond5_rejects_overlong_title_and_description(self):
         for key, value in (("title", "T" * 81), ("description", "D" * 501)):
             with self.subTest(field=key):

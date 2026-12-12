@@ -4,7 +4,7 @@ Run with:
     python -m unittest tests.test_real_dji_motion -v
 
 Optionally override the fixture with DJI_TEST_VIDEO=/path/to/other.MP4.
-Uses production clip limits (5/22/30 seconds) and actual OpenCV.
+Uses production clip limits (5.1/22/30 seconds) and actual OpenCV.
 The original fixture is read-only; scripts write analysis only to a temp directory.
 """
 import hashlib
@@ -16,8 +16,9 @@ import sys
 import tempfile
 import unittest
 
+from trim_bounds import MIN_TRIM_SECONDS, valid_trim
+
 ROOT = Path(__file__).resolve().parents[1]
-MIN_CLIP_SECONDS = 5.0
 MAX_CLIP_SECONDS = 30.0
 FIXTURE = ROOT / "tests" / "fixtures" / "dji" / "354022_DJI_0408.MP4"
 FIXTURE_SHA256 = "43ff72ef1f3b7167b71b6672b3694d50e3fc339f38e3a905f5a40ada0b7773e5"
@@ -68,12 +69,12 @@ class RealDjiMotionIntegrationTests(unittest.TestCase):
 
             result = json.loads(candidates.read_text())
             self.assertEqual(result["source"], source.name)
-            self.assertGreater(float(result["duration"]), MIN_CLIP_SECONDS)
+            self.assertGreater(float(result["duration"]), MIN_TRIM_SECONDS)
 
             clips = result["clips"]
             self.assertTrue(
                 clips,
-                "Hypothesis failed: the real DJI clip produced no >=5s usable "
+                f"Hypothesis failed: the real DJI clip produced no >={MIN_TRIM_SECONDS}s usable "
                 "candidate. Inspect motion warnings and excluded intervals "
                 f"before changing the algorithm or this assertion. Excluded: {result['excluded']}",
             )
@@ -82,9 +83,7 @@ class RealDjiMotionIntegrationTests(unittest.TestCase):
                 with self.subTest(clip=clip["id"]):
                     start = float(clip["start"])
                     end = float(clip["end"])
-                    self.assertGreaterEqual(start, 0)
-                    self.assertLessEqual(end, float(result["duration"]) + 0.01)
-                    self.assertGreaterEqual(end - start, MIN_CLIP_SECONDS - 0.02)
+                    self.assertTrue(valid_trim(start, end, float(result["duration"]), minimum=MIN_TRIM_SECONDS))
                     self.assertLessEqual(end - start, MAX_CLIP_SECONDS + 0.02)
                     self.assertAlmostEqual(float(clip["duration"]), end - start, delta=0.02)
                     for excluded in result["excluded"]:

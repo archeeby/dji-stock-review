@@ -1,4 +1,5 @@
 from workspace_paths import data_root
+from trim_bounds import MIN_TRIM_SECONDS, editor_duration, editor_start, valid_trim
 import json
 import math
 import statistics
@@ -22,7 +23,7 @@ motion = json.loads(
 )
 
 duration = float(composition["duration"])
-MIN_LENGTH = 5.0
+MIN_LENGTH = MIN_TRIM_SECONDS
 TARGET_LENGTH = 22.0
 MAX_LENGTH = 30.0
 
@@ -75,12 +76,10 @@ usable = []
 cursor = 0.0
 
 for interval in excluded:
-    if interval["start"] - cursor >= MIN_LENGTH:
-        usable.append((cursor, interval["start"]))
+    usable.append((cursor, interval["start"]))
     cursor = max(cursor, interval["end"])
 
-if duration - cursor >= MIN_LENGTH:
-    usable.append((cursor, duration))
+usable.append((cursor, duration))
 
 measurements = [
     m for m in composition["measurements"]
@@ -132,9 +131,12 @@ def motion_change_score(time):
 clips = []
 
 for segment_start, segment_end in usable:
-    start = segment_start
+    # Round inward before selection so emitted bounds respect both the editor
+    # precision and the excluded motion intervals.
+    start = editor_start(segment_start)
+    segment_end = editor_duration(segment_end)
 
-    while segment_end - start >= MIN_LENGTH:
+    while valid_trim(start, segment_end, duration, minimum=MIN_LENGTH):
         remaining = segment_end - start
 
         if remaining <= MAX_LENGTH:
@@ -168,10 +170,11 @@ for segment_start, segment_end in usable:
             else:
                 end = preferred
 
+        end = round(end, 2)
         clips.append({
             "id": f"auto_{len(clips) + 1:02d}",
-            "start": round(start, 2),
-            "end": round(end, 2),
+            "start": start,
+            "end": end,
             "duration": round(end - start, 2),
             "status": "auto_candidate"
         })

@@ -3,6 +3,7 @@
 import re
 
 PLATFORM = "shutterstock"
+PUBLISHING_NOTE = "Verify suggested categories and editorial, mature content, and illustration flags before submission."
 
 COLUMNS = (
     "Filename", "Description", "Keywords", "Categories",

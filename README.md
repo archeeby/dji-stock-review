@@ -30,6 +30,20 @@ See [setup](docs/setup.md) for prerequisites, Ollama models, and verified vs. un
 
 The application uses `~/workspace/DroneStock` as its data workspace and `~/workspace/DroneStock/dji-stock-review` as its Git repository. The default data root is the repository’s parent directory; set `DJI_STOCK_ROOT` to an absolute path for a separate workspace. Script execution is relative to the repository, independent of the current working directory.
 
+## Publishing
+
+Open **Publishing** in Streamlit and choose a platform, optional country, and batch size. Each platform has one active batch under `platforms/<platform>/publishing-batch/`. Its CSV maps to hard links to the current Approved exports. Existing platform upload folders stay separate. Open the batch folder in Finder on macOS and use the marketplace's manual upload workflow.
+
+Select only the files that succeeded. **Mark as uploaded** records receipt and keeps the files staged. **Mark as submitted & clean** records submission for review and removes only those staged links. Unconfirmed files remain in the batch. **Cancel batch** clears the managed staging and preserves all confirmed statuses, including uploads that can be marked submitted later. Use **Update moderation status** to record outcomes and the explicit retry option to prepare returned clips. The ledger lives in `metadata/publications.json`.
+
+The five known Pond5 pilot clips can be registered through an explicit action that verifies local filenames and records their marketplace IDs as submitted. The optional Pond5 price uses the CSV's USD field. The submission limit shown is advisory. Local technical checks and prior submission do not establish Pond5 moderation or acceptance of non-native MP4 or 2720×1530 footage. [Pond5 CSV guidance](https://contributor.pond5.com/getting-started/preparing-your-files/) · [Pond5 footage requirements](https://contributor.pond5.com/getting-started/preparing-your-files-2/footage/)
+
+Adobe batches use the official five-column UTF-8 CSV template. The default category is Travel (21). To set a different numeric category for a specific clip, add its original export filename and category number under the `adobe` object in `metadata/platform_category_overrides.json` before preparing the batch. Set the Contributor Portal metadata language to match your titles and keywords. **Regenerate CSV** upgrades a previously prepared Adobe batch in place and preserves category numbers already saved in its manifest. [Adobe CSV requirements](https://helpx.adobe.com/stock/contributor/manage-your-portfolio/csv-requirements-content.html)
+
+Adobe and Pond5 Publishing check the exported video stream for the full 5–60-second duration range. Publishing shows measured exclusions and flags short clips in an existing batch while preserving its membership and recorded outcomes. A new Approved export that falls short is retried using the original frame timestamps inside its approved interval. If the interval has too few frames, adjust the trim in Review. Existing matching exports are reused and need a separate approved repair if their actual durations are too short.
+
+New automatic candidates and new or edited Review trims require at least 5.1 seconds to allow for frame-boundary rounding. Existing approved trims of at least 5.0 seconds keep their saved boundaries when left unchanged. Exports still require at least 5.0 seconds of measured video.
+
 ## Platform status
 
 - macOS Apple Silicon: primary development environment; no automated clean-machine verification yet.

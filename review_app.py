@@ -6,7 +6,10 @@ from pathlib import Path
 import streamlit as st
 from library_stats import get_library_stats
 from review_navigation import candidate_order, next_after_decision
-from trim_bounds import MIN_CLIP_SECONDS, editor_duration, normalize_trim, valid_trim
+from trim_bounds import (
+    MIN_CLIP_SECONDS, MIN_TRIM_SECONDS, adjust_trim_end, editor_duration,
+    normalize_trim, trim_error, trim_minimum, valid_trim,
+)
 from geographic_enrichment import map_url, source_gps
 from candidate_reviews import key_for, get_review, review_status, status_label, save_review, undo_review
 
@@ -14,6 +17,13 @@ ROOT = data_root()
 WORK = ROOT / "metadata" / "videos"
 
 st.set_page_config(page_title="DJI Stock Review v2", layout="wide", initial_sidebar_state="collapsed")
+if st.radio("Page", ("Review", "Publishing"), horizontal=True, key="publish-page",
+            label_visibility="collapsed") == "Publishing":
+    from stock.publishing_page import show_publishing
+
+    show_publishing(ROOT)
+    st.stop()
+
 st.markdown("""<style>
 /* Laptop-first: retain readable controls while removing Streamlit's default gaps. */
 .block-container {max-width:100% !important;padding:3.6rem 0.85rem 1.2rem !important}
@@ -219,7 +229,7 @@ if len(source_matches) != 1:
 original = source_matches[0]
 duration = float(candidates_data.get("duration") or 0)
 if duration < MIN_CLIP_SECONDS:
-    st.error("Source video must be at least 5 seconds long")
+    st.error(f"Source video must be at least {MIN_CLIP_SECONDS:g} seconds long")
     st.stop()
 
 st.caption(f"{source_name} · {clip_id} · {statuses[current_index].upper()} · {position+1}/{len(visible)} in filter")
@@ -246,8 +256,14 @@ for k, value in ((start_key, float(saved.get("start", clip["start"]))),
 
 # Use an inward-rounded editor maximum without changing the source duration.
 trim_max = editor_duration(duration)
+saved_bounds = (float(saved.get("start", clip["start"])), float(saved.get("end", clip["end"])))
+approved_bounds = (saved_bounds if review_status(saved) == "approved"
+                   and valid_trim(*saved_bounds, duration) else None)
+control_max = max(trim_max, approved_bounds[1]) if approved_bounds else trim_max
 
 def normalize_editor(changed=None):
+    if (st.session_state[start_key], st.session_state[end_key]) == approved_bounds:
+        return
     a, b = normalize_trim(st.session_state[start_key], st.session_state[end_key],
                           duration, changed)
     st.session_state[start_key] = a
@@ -256,9 +272,9 @@ def normalize_editor(changed=None):
 
 def adjust_end(delta):
     """Adjust only End, keeping Start fixed and enforcing valid bounds."""
-    from trim_bounds import adjust_trim_end
     st.session_state[end_key] = adjust_trim_end(
-        st.session_state[start_key], st.session_state[end_key], duration, delta)
+        st.session_state[start_key], st.session_state[end_key], duration, delta,
+        minimum=MIN_TRIM_SECONDS)
 
 
 def reset_trim():
@@ -304,18 +320,19 @@ with left:
             start_col, end_col, minus_col, plus_col, reset_col = st.columns(
                 [1, 1, .38, .38, .65], gap="small", vertical_alignment="bottom")
             with start_col:
-                st.number_input("Start (s)", min_value=0.0, max_value=trim_max, step=0.1,
+                st.number_input("Start (s)", min_value=0.0, max_value=control_max, step=0.1,
                                 format="%.2f", key=start_key,
                                 on_change=normalize_editor, args=("start",))
             with end_col:
-                st.number_input("End (s)", min_value=0.0, max_value=trim_max, step=0.1,
+                st.number_input("End (s)", min_value=0.0, max_value=control_max, step=0.1,
                                 format="%.2f", key=end_key,
                                 on_change=normalize_editor, args=("end",))
             start, end = float(st.session_state[start_key]), float(st.session_state[end_key])
-            valid = valid_trim(start, end, duration)
+            minimum = trim_minimum(start, end, approved_bounds)
+            valid = valid_trim(start, end, duration, minimum=minimum)
             with minus_col:
                 st.button("−", key=f"trim_minus:{identity}", use_container_width=True,
-                          disabled=end <= start + MIN_CLIP_SECONDS + 1e-9,
+                          disabled=end <= start + MIN_TRIM_SECONDS + 1e-9,
                           help="Shorten by 1 second", on_click=adjust_end, args=(-1.0,))
             with plus_col:
                 st.button("+", key=f"trim_plus:{identity}", use_container_width=True,
@@ -325,7 +342,7 @@ with left:
                 st.button("Reset", help="Restore original AI-generated clip boundaries", use_container_width=True,
                           on_click=reset_trim)
         if not valid:
-            st.error("Invalid trim: minimum 5 seconds; boundaries must be within source duration")
+            st.error(trim_error(minimum))
 with right:
     tab_meta, tab_notes = st.tabs(["Stock metadata", "Notes"])
     with tab_meta:
@@ -357,10 +374,19 @@ def collect(status):
             "description": description.strip(), "keywords": keywords.strip(), "note": note.strip()}
 
 def save_decision(status):
-    if not valid:
-        st.error("Invalid boundaries")
+    if not valid and status == "approved":
+        st.error(trim_error(minimum))
         return
-    action = save_review(reviews_path, source_name, clip_id, collect(status))
+    value = collect(status)
+    if not valid:
+        # Reject the candidate without saving an invalid draft trim.
+        value.pop("start")
+        value.pop("end")
+    try:
+        action = save_review(reviews_path, source_name, clip_id, value)
+    except ValueError as error:
+        st.error(str(error))
+        return
     action.update(folder=folder_name, index=current_index)
     st.session_state.setdefault("decision_history", []).append(action)
     if status == "rejected":
@@ -379,7 +405,7 @@ actions = st.container(key="review_actions")
 with actions:
     reject_col, approve_col, undo_col, export_col = st.columns([1.2, 1.2, 1, 1.35], gap="small")
     with reject_col:
-        if st.button("❌ Reject", use_container_width=True, disabled=not valid):
+        if st.button("❌ Reject", use_container_width=True):
             save_decision("rejected")
     with approve_col:
         if st.button("✅ Approve", type="primary", use_container_width=True, disabled=not valid):
@@ -393,7 +419,15 @@ with actions:
             if selected_decided:
                 # Persisted decisions are reversible even in a fresh session.
                 # The selected candidate takes precedence over unrelated history.
-                save_review(reviews_path, source_name, clip_id, collect("pending"))
+                pending = collect("pending")
+                if not valid:
+                    pending.pop("start")
+                    pending.pop("end")
+                try:
+                    save_review(reviews_path, source_name, clip_id, pending)
+                except ValueError as error:
+                    st.error(str(error))
+                    st.stop()
                 action = {"folder": folder_name, "key": review_key}
                 st.session_state["decision_history"] = [
                     item for item in st.session_state.get("decision_history", [])

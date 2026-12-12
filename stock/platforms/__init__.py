@@ -23,4 +23,7 @@ def make_row(platform, record, overrides=None):
     if platform == "shutterstock":
         return adapter.make_row(record, keywords, overrides or {})
 
+    if platform == "adobe":
+        return adapter.make_row(record, keywords, (overrides or {}).get("adobe"))
+
     return adapter.make_row(record, keywords)
