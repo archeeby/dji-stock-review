@@ -5,6 +5,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from stock.media import duration_issue, media_issues, probe_video
+from trim_bounds import MIN_CLIP_SECONDS
 
 PLATFORM = "adobe"
 PUBLISHING_NOTE = (
@@ -78,7 +79,7 @@ def legacy_csv_row(row):
 @lru_cache(maxsize=2048)
 def _validate_video(path, size, mtime_ns, inode):
     _, _, duration = probe_video(path)
-    return duration_issue(duration, 5, 60)
+    return duration_issue(duration, MIN_CLIP_SECONDS, 60)
 
 
 def publication_media_issues(paths):

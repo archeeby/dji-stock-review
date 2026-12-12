@@ -436,8 +436,9 @@ class CandidateReviewTests(unittest.TestCase):
                     candidates.write_text(json.dumps(data))
                     self.path.write_text('{}')
                     if origin == 'review':
-                        cr.save_review(self.path, 'source.MP4', 'auto_01',
-                                       {'status': 'pending', 'start': start, 'end': end})
+                        # Seed historical data, including bounds the current save path rejects.
+                        self.path.write_text(json.dumps({'source_auto_01.mp4': {
+                            'status': 'pending', 'start': start, 'end': end}}))
                     before = self.path.read_bytes(), candidates.read_bytes()
                     # Each subcase must exercise preview generation, not its cache.
                     import streamlit as st
@@ -461,13 +462,13 @@ class CandidateReviewTests(unittest.TestCase):
         for label in ('✅ Approve', '❌ Reject'):
             with self.subTest(decision=label):
                 data = dict(self.data, duration=116.817, clips=[
-                    dict(self.data['clips'][0], start=111.82, end=116.82)] + self.data['clips'][1:])
+                    dict(self.data['clips'][0], start=111.71, end=116.82)] + self.data['clips'][1:])
                 candidates = self.folder / 'clip_candidates.json'
                 candidates.write_text(json.dumps(data))
                 self.path.write_text('{}')
                 before = candidates.read_bytes()
                 with self.ui() as (app, _):
-                    self.assertEqual([x.value for x in app.number_input], [111.81, 116.81])
+                    self.assertEqual([x.value for x in app.number_input], [111.71, 116.81])
                     self.assertEqual(app.number_input[1].max, 116.81)
                     app.number_input[0].set_value(115.0).run()
                     self.assertFalse(app.exception)
@@ -477,21 +478,22 @@ class CandidateReviewTests(unittest.TestCase):
                     self.assertEqual(app.number_input[1].value, 116.81)
                     app.number_input[0].set_value(100.0).run()
                     self.click(app, 'Reset')
-                    self.assertEqual([x.value for x in app.number_input], [111.81, 116.81])
+                    self.assertEqual([x.value for x in app.number_input], [111.71, 116.81])
                     self.assertEqual(self.reviews(), {})
                     self.click(app, label)
                     saved = self.reviews()['source_auto_01.mp4']
-                    self.assertEqual((saved['start'], saved['end']), (111.81, 116.81))
+                    self.assertEqual((saved['start'], saved['end']), (111.71, 116.81))
                     self.click(app, '↶ Undo')
-                    self.assertEqual([x.value for x in app.number_input], [111.81, 116.81])
+                    self.assertEqual([x.value for x in app.number_input], [111.71, 116.81])
                     self.assertEqual(self.status('auto_01'), 'pending')
                     self.assertEqual(candidates.read_bytes(), before)
 
     def test_export_rejects_end_beyond_actual_duration_without_encoding(self):
         data = dict(self.data, duration=116.817)
         (self.folder / 'clip_candidates.json').write_text(json.dumps(data))
-        cr.save_review(self.path, 'source.MP4', 'auto_01',
-                       {'status': 'approved', 'start': 100.0, 'end': 116.818})
+        # Feed the exporter historical bad data directly, bypassing the save guard.
+        self.path.write_text(json.dumps({'source_auto_01.mp4': {
+            'status': 'approved', 'start': 100.0, 'end': 116.818}}))
         with patch.object(export_approved, 'WORK', self.work), patch.object(
                 export_approved, 'ORIGINALS', self.root / 'originals'), patch.object(
                 export_approved, 'DEST', self.root / 'exports/approved'), patch.object(
@@ -499,6 +501,79 @@ class CandidateReviewTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'Invalid boundaries'):
                 export_approved.export('source')
             run.assert_not_called()
+
+    def test_save_rejects_new_and_changed_short_trims_but_preserves_legacy_approval(self):
+        source, clip_id = 'source.MP4', 'auto_01'
+        for status in ('pending', 'approved', 'rejected'):
+            with self.subTest(status=status), self.assertRaisesRegex(ValueError, 'at least 5.1 seconds'):
+                cr.save_review(self.path, source, clip_id, {'status': status, 'start': 0, 'end': 5.099999})
+        self.assertEqual(self.reviews(), {})
+        cr.save_review(self.path, source, clip_id, {'status': 'pending', 'start': 0, 'end': 5.1})
+        self.assertEqual(self.reviews()['source_auto_01.mp4']['end'], 5.1)
+
+        self.path.write_text(json.dumps({'auto_01': {'status': 'approved', 'start': 1.0, 'end': 6.05}}))
+        cr.save_review(self.path, source, clip_id, {'status': 'approved', 'title': 'Updated title'})
+        saved = self.reviews()['source_auto_01.mp4']
+        self.assertEqual((saved['start'], saved['end']), (1.0, 6.05))
+        before = self.path.read_bytes()
+        with self.assertRaisesRegex(ValueError, 'at least 5.1 seconds'):
+            cr.save_review(self.path, source, clip_id, dict(saved, start=1.01, end=6.06))
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_review_controls_enforce_margin_for_new_or_edited_trims(self):
+        with self.ui() as (app, _):
+            app.number_input[1].set_value(5.09).run()
+            approve = next(b for b in app.button if b.label == '✅ Approve')
+            self.assertTrue(approve.disabled)
+            self.assertTrue(any('at least 5.1 seconds' in error.value for error in app.error))
+            self.assertEqual(self.reviews(), {})
+            app.number_input[1].set_value(5.1).run()
+            self.assertFalse(next(b for b in app.button if b.label == '✅ Approve').disabled)
+            self.assertTrue(next(b for b in app.button if b.label == '−').disabled)
+            self.click(app, '✅ Approve')
+            self.assertEqual(self.reviews()['source_auto_01.mp4']['end'], 5.1)
+
+        self.path.write_text(json.dumps({'source_auto_01.mp4': {
+            'status': 'approved', 'start': 0.0, 'end': 5.05}}))
+        before = self.path.read_bytes()
+        with self.ui() as (app, _):
+            next(s for s in app.selectbox if s.label == 'Status').select('Approved').run()
+            self.assertEqual([x.value for x in app.number_input], [0.0, 5.05])
+            self.assertFalse(next(b for b in app.button if b.label == '✅ Approve').disabled)
+            app.number_input[1].set_value(5.07).run()
+            self.assertTrue(next(b for b in app.button if b.label == '✅ Approve').disabled)
+            self.assertEqual(self.path.read_bytes(), before)
+
+    def test_approval_without_trim_override_checks_candidate_bounds(self):
+        data = dict(self.data, clips=[dict(self.data['clips'][0], end=5.09)])
+        (self.folder / 'clip_candidates.json').write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError, 'at least 5.1 seconds'):
+            self.save('auto_01', 'approved')
+        self.assertEqual(self.reviews(), {})
+
+    def test_short_candidate_can_be_rejected_without_saving_invalid_trim(self):
+        data = dict(self.data, clips=[dict(self.data['clips'][0], end=5.05)])
+        (self.folder / 'clip_candidates.json').write_text(json.dumps(data))
+        with self.ui() as (app, _):
+            self.assertTrue(next(b for b in app.button if b.label == '✅ Approve').disabled)
+            self.click(app, '❌ Reject')
+        saved = self.reviews()['source_auto_01.mp4']
+        self.assertEqual(saved['status'], 'rejected')
+        self.assertNotIn('start', saved)
+        self.assertNotIn('end', saved)
+
+    def test_undo_historical_rounded_trim_preserves_bounds(self):
+        data = dict(self.data, duration=116.817,
+                    clips=[dict(self.data['clips'][0], start=111.82, end=116.82)])
+        (self.folder / 'clip_candidates.json').write_text(json.dumps(data))
+        historic = {'status': 'approved', 'start': 111.82, 'end': 116.82}
+        self.path.write_text(json.dumps({'source_auto_01.mp4': historic}))
+        with self.ui() as (app, _):
+            next(s for s in app.selectbox if s.label == 'Status').select('Approved').run()
+            self.click(app, '↶ Undo')
+            self.assertFalse(app.exception)
+        review = self.reviews()['source_auto_01.mp4']
+        self.assertEqual((review['status'], review['start'], review['end']), ('pending', 111.82, 116.82))
 
     def navigation_source(self, folder_name, source_name, ids, decisions):
         folder = self.work / folder_name

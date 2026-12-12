@@ -42,6 +42,8 @@ Adobe batches use the official five-column UTF-8 CSV template. The default categ
 
 Adobe and Pond5 Publishing check the exported video stream for the full 5–60-second duration range. Publishing shows measured exclusions and flags short clips in an existing batch while preserving its membership and recorded outcomes. A new Approved export that falls short is retried using the original frame timestamps inside its approved interval. If the interval has too few frames, adjust the trim in Review. Existing matching exports are reused and need a separate approved repair if their actual durations are too short.
 
+New automatic candidates and new or edited Review trims require at least 5.1 seconds to allow for frame-boundary rounding. Existing approved trims of at least 5.0 seconds keep their saved boundaries when left unchanged. Exports still require at least 5.0 seconds of measured video.
+
 ## Platform status
 
 - macOS Apple Silicon: primary development environment; no automated clean-machine verification yet.

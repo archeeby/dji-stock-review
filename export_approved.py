@@ -120,7 +120,7 @@ def export(folder):
                     _, _, duration = probe_video(temporary)
                     if duration < MIN_CLIP_SECONDS:
                         raise ValueError(f"{filename} would export at {float(duration):.6f} s. "
-                                         "Adjust the approved trim to provide at least 5 seconds.")
+                                         f"Adjust the approved trim to provide at least {MIN_CLIP_SECONDS:g} seconds.")
                 temporary.replace(target)
                 atomic_json(manifest, dict(spec, metadata=current))
             finally:

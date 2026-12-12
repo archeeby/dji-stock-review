@@ -28,7 +28,7 @@ def probe_video(path):
 def duration_issue(duration, minimum, maximum):
     if not minimum <= duration <= maximum:
         measured = f"{float(duration):.9f}".rstrip("0").rstrip(".")
-        return f"Video duration is {measured} s. Required range is {minimum}–{maximum} s."
+        return f"Video duration is {measured} s. Required range is {minimum:g}–{maximum:g} s."
     return None
 
 

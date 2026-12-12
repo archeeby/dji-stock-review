@@ -11,6 +11,7 @@ from fractions import Fraction
 from pathlib import Path
 
 from stock.media import duration_issue, media_issues, probe_video
+from trim_bounds import MIN_CLIP_SECONDS
 
 PLATFORM = "pond5"
 LABEL = "Pond5"
@@ -69,7 +70,7 @@ def make_row(record, keywords):
 @lru_cache(maxsize=2048)
 def _validate_video(path, size, mtime_ns, inode):
     video, container, duration = probe_video(path)
-    if issue := duration_issue(duration, 5, 60):
+    if issue := duration_issue(duration, MIN_CLIP_SECONDS, 60):
         return issue
     try:
         fps = Fraction(video["avg_frame_rate"])
