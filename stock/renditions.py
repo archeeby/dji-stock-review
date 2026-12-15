@@ -227,8 +227,14 @@ def render(original: Path, approved: Path, spec: dict, profile: VideoProfile,
     if frame_signature(stats) != expected_frames:
         raise ValueError(f"{approved.name}: rendition changed the selected original frames")
     validate(output, profile)
-    if _timeline(output) != approved_timeline or _duration(output, profile.minimum) != approved_duration:
-        raise ValueError(f"{approved.name}: rendition changed the approved frame timing or duration")
+    output_timeline = _timeline(output)
+    output_duration = _duration(output, profile.minimum)
+    if output_timeline != approved_timeline or output_duration != approved_duration:
+        facts = []
+        for path in (approved, output):
+            facts.append(_probe(path, "-select_streams", "v:0", "-show_streams", "-show_frames", "-show_packets",
+                                "-show_entries", "stream=time_base,duration_ts,avg_frame_rate:frame=best_effort_timestamp,duration:packet=pts,dts,duration"))
+        raise ValueError(f"{approved.name}: rendition changed the approved frame timing or duration: {facts}")
     rendition, _, _ = _streams(output)
     if _rate(rendition) != _rate(video):
         raise ValueError(f"{approved.name}: rendition changed the original frame rate")
