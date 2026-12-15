@@ -23,6 +23,39 @@ originals/*.MP4
 
 `run_batch.py` discovers videos under `originals/`, skips completed processing, and runs `run_pipeline.py` for each remaining video. Exports are deferred until manual approval.
 
+## Marketplace batch media
+
+Publishing reads current Approved exports and their source manifests. Adobe, Pond5 and
+Shutterstock continue to stage hard links from Approved exports and use their existing
+metadata and publication workflows. The standalone platform export CLI remains unchanged.
+
+iStock Full HD is an optional, versioned technical profile used only in Prepare Batch
+and its explicit retry operation. A compatible Approved MP4 is staged directly. An
+incompatible clip is rendered from the verified original with the shared Approved-export
+frame selector and the profile's output settings. Each validated rendition lives under
+`platforms/istock/.renditions/<batch-id>/` and is staged by hard link into
+`platforms/istock/publishing-batch/`. This stores one physical rendition, separate from
+the Approved export. No persistent cross-batch cache or upscale profile is implemented.
+
+New Approved exports record the successful selection mode and renderer revision and
+bind them to source and output SHA-256 digests and the exact pre-encode frame timestamps. Historical sidecars remain readable.
+A historical clip that requires rendering must provide a uniquely matching decoded
+frame sequence under the supported selection paths. Many historical lossy exports
+cannot meet that check and require explicit review before preparation.
+
+The profiled batch manifest records media inputs and output identities independently of
+descriptive metadata. A verified receipt is written before a rendition is staged.
+Retries reuse validated files when the profile, approval and source are unchanged.
+Partial confirmation and cancellation preserve the publication ledger and remove only
+identity-verified staging files and batch renditions. Retries and cleanup recover tracked scratch directories and leave unknown files for inspection.
+Direct rendering requires FFmpeg with pre-encode frame statistics support (6.1 or newer).
+
+New candidate and edit intervals use a 5.1-second minimum. The existing Approved
+interval and the actual video stream use the 5.0-second floor. iStock readiness denotes
+technical preparation only. Complete metadata and submission manually in ESP. The
+local profile is provisional pending signed-in contributor verification, and the
+repository does not generate an ESP CSV.
+
 ## AI models (confirmed in code)
 
 | Purpose | Model | Runtime | Source |
@@ -32,7 +65,7 @@ originals/*.MP4
 
 Both currently use `http://localhost:11434/api/chat` hardcoded. The vision model receives a JPEG frame extracted using OpenCV. Metadata generation uses structured JSON responses and includes a location context. Exact model digests are **not pinned** in the repository.
 
-**Not AI models:** `analyze_camera_motion_batch.py` uses optical flow, feature tracking, affine transforms and jerk estimates with OpenCV/NumPy. `analyze_composition_batch.py` uses histogram and grayscale changes. `detect_scenes_v4_batch.py` uses deterministic heuristics to identify usable segments and candidate boundaries (5–30 seconds; target 22 seconds).
+**Not AI models:** `analyze_camera_motion_batch.py` uses optical flow, feature tracking, affine transforms and jerk estimates with OpenCV/NumPy. `analyze_composition_batch.py` uses histogram and grayscale changes. `detect_scenes_v4_batch.py` uses deterministic heuristics to identify usable segments and candidate boundaries (5.1–30 seconds; target 22 seconds).
 
 ## Location and data integrity
 

@@ -56,7 +56,7 @@ The checked-in fixture is `tests/fixtures/dji/354022_DJI_0408.MP4`. It is an **i
 43ff72ef1f3b7167b71b6672b3694d50e3fc339f38e3a905f5a40ada0b7773e5
 ```
 
-The test verifies the fixture hash before processing and checks the source hash afterward. Analysis JSON goes to a temporary directory, not alongside the fixture. It asserts production clip limits (minimum 5 seconds, maximum 30 seconds), excludes motion-warning intervals, and requires at least one usable candidate. On the verified local macOS run it produced a candidate from 0.00 to 7.41 seconds.
+The test verifies the fixture hash before processing and checks the source hash afterward. Analysis JSON goes to a temporary directory, not alongside the fixture. It asserts production clip limits (minimum 5.1 seconds, maximum 30 seconds), excludes motion-warning intervals, and requires at least one usable candidate. On the verified local macOS run it produced a candidate from 0.00 to 7.41 seconds.
 
 To run the same test against a **different** local video, without changing the committed fixture:
 
@@ -117,7 +117,7 @@ Do not enable heavy AI E2E on ordinary hosted PR CI or silently download multi-G
 ## Failure triage
 
 - Unit failure: inspect the failing assertion and fixture/mocks.
-- Lightweight integration failure: inspect captured script stdout/stderr, OpenCV/platform differences, candidate/excluded JSON, and fixture SHA-256. Do not change 5–30 second production limits to obtain a green build.
+- Lightweight integration failure: inspect captured script stdout/stderr, OpenCV/platform differences, candidate/excluded JSON, and fixture SHA-256. Do not change 5.1–30 second candidate limits to obtain a green build.
 - Heavy AI failure: check Ollama availability, model tags, RAM, network/GPS resolution, cached metadata and actual JSON contracts before changing production behavior.
 
 Never merge solely because one local test passed. Review all required CI checks and obtain explicit human approval to merge.
@@ -167,3 +167,20 @@ DJI_RUN_OLLAMA_E2E=1 python scripts/structured_tests.py --suite ollama --json /t
 ```
 
 The second command requires a running local Ollama and both installed models.
+
+
+### iStock fixture acceptance
+
+Run the focused real-media and Streamlit regressions in temporary workspaces.
+
+```bash
+../.venv312/bin/python -B -m unittest tests.test_marketplace_renditions -v
+```
+
+For manual acceptance, start `scripts/accept.sh` for the PR with
+`DJI_STOCK_ROOT` pointing to an isolated workspace with prepared fixture approvals.
+Choose **Publishing → iStock → Full HD**, prepare the fixture batch, and check that
+the page reports local media readiness and manual ESP metadata. Verify that native
+Full HD clips share the Approved inode, while rendered clips share only their
+batch-owned rendition inode. Cancel the fixture batch and confirm that the original
+and Approved videos remain intact. Do not use the production workspace for this check.

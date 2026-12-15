@@ -2,8 +2,14 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
+import hashlib
 import json
 import subprocess
+
+
+def file_digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def probe_video(path):
