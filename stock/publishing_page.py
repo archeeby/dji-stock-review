@@ -6,14 +6,14 @@ import sys
 import streamlit as st
 
 from library_stats import get_library_stats
-from stock.platforms import ADAPTERS
+from stock.platforms import PUBLISHING_ADAPTERS
 from stock.publications import MODERATION, POND5_PILOT, STATUSES, Publishing
 
 
 def show_publishing(root):
     st.header("Publishing")
-    platform = st.selectbox("Platform", list(ADAPTERS),
-                            format_func=lambda key: getattr(ADAPTERS[key], "LABEL", key.title()))
+    platform = st.selectbox("Platform", list(PUBLISHING_ADAPTERS),
+                            format_func=lambda key: getattr(PUBLISHING_ADAPTERS[key], "LABEL", key.title()))
     try:
         publish = Publishing(root, platform)
         _show_batch_controls(publish)
@@ -68,8 +68,14 @@ def _show_batch_controls(publish):
                                value=min(10, max(eligible, 1)), step=1)
         price_label = getattr(publish.adapter, "PRICE_LABEL", None)
         price = st.text_input(f"{price_label} · optional") if price_label else None
+        profile = (st.selectbox("Video profile", list(publish.profiles),
+                                format_func=lambda key: publish.profiles[key].name)
+                   if publish.profiles else None)
         if st.button("Prepare batch", disabled=not eligible):
-            publish.prepare(size, country=country, retry=retry, price=price)
+            if publish.profiles:
+                publish.prepare(size, country=country, retry=retry, profile=profile, progress=_progress())
+            else:
+                publish.prepare(size, country=country, retry=retry, price=price)
             st.rerun()
     if exclusions:
         with st.expander(f"Excluded clips · {len(exclusions)}"):
@@ -99,6 +105,15 @@ def _show_batch_controls(publish):
                 st.rerun()
 
 
+def _progress():
+    bar = st.progress(0, text="Preparing marketplace media")
+
+    def update(done, total, filename):
+        bar.progress(done / total, text=f"{done}/{total} · {filename}")
+
+    return update
+
+
 def _show_active(publish, state, batch, records):
     remaining = publish.remaining(batch, state)
     ready = publish.ready(batch, state, records)
@@ -107,7 +122,11 @@ def _show_active(publish, state, batch, records):
     batch_id = batch["id"]
     st.subheader(f"Current batch · {len(remaining)} remaining of {len(batch['entries'])}")
     st.text(f"Folder  {publish.folder}")
-    st.text(f"CSV     {publish.csv}")
+    if publish.profiles:
+        st.caption("Local media prepared. Complete metadata and submission manually in ESP." if ready else
+                   "Local media preparation is incomplete or needs attention.")
+    else:
+        st.text(f"CSV     {publish.csv}")
     if (remaining and hasattr(publish.adapter, "upgrade_csv_row")
             and st.button("Regenerate CSV", disabled=publish.changed_reviews(remaining, records))):
         publish.regenerate_csv(batch_id)
@@ -126,7 +145,14 @@ def _show_active(publish, state, batch, records):
             st.warning("The batch needs repair or cleanup before use.")
         if unexpected := publish.unexpected_files(remaining):
             st.caption("Other files in the batch folder · " + ", ".join(unexpected))
-        if st.button("Resume staging or cleanup", disabled=changed or bool(issues)):
+        if publish.profiles:
+            if not batch["cancelled"] and st.button("Retry Prepare Batch", disabled=changed):
+                publish.retry_preparation(batch_id, progress=_progress())
+                st.rerun()
+            if st.button("Resume staging or cleanup"):
+                publish.update_batch(batch_id, "resume")
+                st.rerun()
+        elif st.button("Resume staging or cleanup", disabled=changed or bool(issues)):
             publish.update_batch(batch_id, "resume")
             st.rerun()
     else:

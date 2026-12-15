@@ -32,7 +32,7 @@ The application uses `~/workspace/DroneStock` as its data workspace and `~/works
 
 ## Publishing
 
-Open **Publishing** in Streamlit and choose a platform, optional country, and batch size. Each platform has one active batch under `platforms/<platform>/publishing-batch/`. Its CSV maps to hard links to the current Approved exports. Existing platform upload folders stay separate. Open the batch folder in Finder on macOS and use the marketplace's manual upload workflow.
+Open **Publishing** in Streamlit and choose a platform, optional country, and batch size. Each platform has one active batch under `platforms/<platform>/publishing-batch/`. For Adobe, Pond5 and Shutterstock, the CSV maps to hard links to the current Approved exports. Existing platform upload folders stay separate. Open the batch folder in Finder on macOS and use the marketplace's manual upload workflow.
 
 Select only the files that succeeded. **Mark as uploaded** records receipt and keeps the files staged. **Mark as submitted & clean** records submission for review and removes only those staged links. Unconfirmed files remain in the batch. **Cancel batch** clears the managed staging and preserves all confirmed statuses, including uploads that can be marked submitted later. Use **Update moderation status** to record outcomes and the explicit retry option to prepare returned clips. The ledger lives in `metadata/publications.json`.
 
@@ -43,6 +43,12 @@ Adobe batches use the official five-column UTF-8 CSV template. The default categ
 Adobe and Pond5 Publishing check the exported video stream for the full 5–60-second duration range. Publishing shows measured exclusions and flags short clips in an existing batch while preserving its membership and recorded outcomes. A new Approved export that falls short is retried using the original frame timestamps inside its approved interval. If the interval has too few frames, adjust the trim in Review. Existing matching exports are reused and need a separate approved repair if their actual durations are too short.
 
 New automatic candidates and new or edited Review trims require at least 5.1 seconds to allow for frame-boundary rounding. Existing approved trims of at least 5.0 seconds keep their saved boundaries when left unchanged. Exports still require at least 5.0 seconds of measured video.
+
+iStock Full HD prepares technical media for manual ESP entry. Compatible Full HD
+exports stage by hard link. Other eligible clips render from the verified original
+into a batch-owned rendition. A historical export with unverified frame selection is
+blocked. Confirm the current Getty Creative Video profile and metadata policy before
+a production pilot. The local profile does not include an ESP CSV or upload integration.
 
 ## Platform status
 

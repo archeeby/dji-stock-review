@@ -1,6 +1,6 @@
 """Registry of independent stock-platform metadata adapters."""
 
-from . import adobe, pond5, shutterstock
+from . import adobe, istock, pond5, shutterstock
 
 ADAPTERS = {
     "pond5": pond5,
@@ -9,6 +9,7 @@ ADAPTERS = {
 }
 
 PLATFORMS = tuple(ADAPTERS)
+PUBLISHING_ADAPTERS = {**ADAPTERS, "istock": istock}
 
 
 def make_row(platform, record, overrides=None):
