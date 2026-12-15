@@ -144,6 +144,77 @@ def _timeline(path: Path) -> tuple[Fraction, ...]:
         raise ValueError(f"{path.name}: cannot verify frame presentation timestamps") from error
 
 
+def _sample_timing(path: Path) -> tuple[tuple[Fraction, Fraction], ...]:
+    info = _probe(path, "-select_streams", "v:0", "-show_packets", "-show_streams",
+                  "-show_entries", "stream=time_base:packet=pts,duration")
+    try:
+        base = Fraction(info["streams"][0]["time_base"])
+        samples = sorted((int(packet["pts"]), int(packet["duration"])) for packet in info["packets"])
+        if not samples or base <= 0 or any(duration <= 0 for _, duration in samples):
+            raise ValueError
+        origin = samples[0][0]
+        return tuple(((pts - origin) * base, duration * base) for pts, duration in samples)
+    except (KeyError, IndexError, TypeError, ValueError, ZeroDivisionError) as error:
+        raise ValueError(f"{path.name}: cannot verify MP4 sample timing") from error
+
+
+def _movie_timescale(path: Path) -> int:
+    """Read the MP4 movie header clock, without reading the media payload."""
+    def boxes(stream, end):
+        while stream.tell() + 8 <= end:
+            start = stream.tell()
+            header = stream.read(8)
+            size = int.from_bytes(header[:4], "big")
+            if size == 1:
+                size = int.from_bytes(stream.read(8), "big")
+            elif size == 0:
+                size = end - start
+            if stream.tell() > start + size or start + size > end:
+                return
+            yield header[4:], start + size
+            stream.seek(start + size)
+
+    with path.open("rb") as stream:
+        for kind, end in boxes(stream, path.stat().st_size):
+            if kind == b"moov":
+                for child, child_end in boxes(stream, end):
+                    if child == b"mvhd":
+                        version = stream.read(1)
+                        if version in (b"\x00", b"\x01"):
+                            stream.seek(11 if version == b"\x00" else 19, 1)
+                            if stream.tell() + 4 <= child_end:
+                                scale = int.from_bytes(stream.read(4), "big")
+                                if scale > 0:
+                                    return scale
+    raise ValueError(f"{path.name}: cannot verify MP4 movie timescale")
+
+
+def _duration_matches_samples(path: Path, reported: Fraction, sample_end: Fraction) -> bool:
+    if reported == sample_end:
+        return True
+    # MOV edit-list lengths are integral movie ticks. Permit exactly the two
+    # adjacent representable endpoints, and only after sample timing matches.
+    scale = _movie_timescale(path)
+    if scale != 1000:
+        return False
+    ticks = sample_end * scale
+    lower = ticks.numerator // ticks.denominator
+    upper = -(-ticks.numerator // ticks.denominator)
+    return reported in (Fraction(lower, scale), Fraction(upper, scale))
+
+
+def _same_sample_timing(approved: Path, output: Path, approved_duration: Fraction,
+                        output_duration: Fraction) -> bool:
+    samples = _sample_timing(approved)
+    if samples != _sample_timing(output):
+        return False
+    if approved_duration == output_duration:
+        return True
+    sample_end = max(start + length for start, length in samples)
+    return (_duration_matches_samples(approved, approved_duration, sample_end)
+            and _duration_matches_samples(output, output_duration, sample_end))
+
+
 def _frame_hashes(command: list[str], lock_fd: int | None) -> tuple[str, ...]:
     try:
         result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=120,
@@ -227,14 +298,10 @@ def render(original: Path, approved: Path, spec: dict, profile: VideoProfile,
     if frame_signature(stats) != expected_frames:
         raise ValueError(f"{approved.name}: rendition changed the selected original frames")
     validate(output, profile)
-    output_timeline = _timeline(output)
     output_duration = _duration(output, profile.minimum)
-    if output_timeline != approved_timeline or output_duration != approved_duration:
-        facts = []
-        for path in (approved, output):
-            facts.append(_probe(path, "-select_streams", "v:0", "-show_streams", "-show_frames", "-show_packets",
-                                "-show_entries", "stream=time_base,duration_ts,avg_frame_rate:frame=best_effort_timestamp,duration:packet=pts,dts,duration"))
-        raise ValueError(f"{approved.name}: rendition changed the approved frame timing or duration: {facts}")
+    if (_timeline(output) != approved_timeline
+            or not _same_sample_timing(approved, output, approved_duration, output_duration)):
+        raise ValueError(f"{approved.name}: rendition changed the approved frame timing or duration")
     rendition, _, _ = _streams(output)
     if _rate(rendition) != _rate(video):
         raise ValueError(f"{approved.name}: rendition changed the original frame rate")

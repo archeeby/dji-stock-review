@@ -115,6 +115,24 @@ class MarketplaceRenditionTests(unittest.TestCase):
         self.assertEqual(probe_video(staged)[2], Fraction(1001, 200))
         self.assertEqual(len(renditions._timeline(staged)), 150)
 
+    def test_mp4_movie_clock_rounding_preserves_exact_sample_timing(self):
+        _, approved = self.clip("A", frames=155)
+        output = self.root / "different-movie-clock.mp4"
+        subprocess.run(["ffmpeg", "-v", "error", "-i", str(approved), "-c", "copy",
+                        "-movie_timescale", "1000", str(output)], check=True)
+        self.assertEqual(renditions._movie_timescale(output), 1000)
+        samples = renditions._sample_timing(approved)
+        self.assertEqual(len(samples), 153)
+        exact = Fraction(153153, 30000)
+        rounded = Fraction(153150, 30000)
+        self.assertTrue(renditions._same_sample_timing(approved, output, exact, rounded))
+        self.assertFalse(renditions._same_sample_timing(approved, output, exact, rounded - Fraction(1, 1000)))
+        with patch("stock.renditions._movie_timescale", return_value=1):
+            self.assertFalse(renditions._same_sample_timing(approved, output, exact, Fraction(5)))
+        shifted = (*samples[:-1], (samples[-1][0], samples[-1][1] - Fraction(1, 30000)))
+        with patch("stock.renditions._sample_timing", side_effect=[samples, shifted]):
+            self.assertFalse(renditions._same_sample_timing(approved, output, exact, rounded))
+
     def test_hevc_preserves_codec_from_original_instead_of_approved_export(self):
         original, approved = self.clip("A", encoder="libx265")
         self.assertEqual(probe_video(original)[0]["codec_name"], "hevc")
