@@ -219,9 +219,9 @@ class Publishing:
             else:
                 row, filename, error = (special(record, clean_keywords(record["review"]["keywords"]), price)
                                         if special else make_row(self.platform, record, overrides))
-            if error and exclusions is not None and self.platform == "shutterstock":
-                exclusions[record["path"]] = error
             if error or not _filename(filename):
+                if exclusions is not None:
+                    exclusions[record["path"]] = error or "Invalid staging filename"
                 continue
             candidates.append((key, record, row, filename))
         issues = self.media_issues([record["path"] for _, record, _, _ in candidates])
@@ -229,7 +229,11 @@ class Publishing:
             exclusions.update(issues)
         found, names = {}, set()
         for key, record, row, filename in candidates:
-            if record["path"] in issues or filename.casefold() in names:
+            if record["path"] in issues:
+                continue
+            if filename.casefold() in names:
+                if exclusions is not None:
+                    exclusions[record["path"]] = f"Duplicate staging filename: {filename}"
                 continue
             names.add(filename.casefold())
             found[key] = dict(filename=filename, original_filename=record["filename"], row=row,

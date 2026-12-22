@@ -409,7 +409,8 @@ class PublishingTests(unittest.TestCase):
             stream = {"codec_name": "h264", "avg_frame_rate": "30000/1001"}
             if duration is not None:
                 stream["duration"] = duration
-            payload = {"streams": [stream], "format": {"format_name": "mov,mp4", "duration": "5.000000"}}
+            payload = {"streams": [stream], "format": {"format_name": "mov,mp4", "duration": "5.000000",
+                                                              "tags": {"major_brand": "isom"}}}
             return subprocess.CompletedProcess(command, 0, stdout=json.dumps(payload).encode())
 
         records = self.publish.records()
@@ -490,8 +491,105 @@ class PublishingTests(unittest.TestCase):
             self.assertFalse(app.error)
             batch = self.publish.batch()
             self.assertEqual(len(batch["entries"]), 95)
+            self.assertTrue(any("Finish or cancel the current batch" in text.value for text in app.caption))
             self.assertEqual(len(self.publish.state()["pond5"]), 5)
             self.assertTrue(self.publish.ready(batch, self.publish.state(), self.publish.records()))
+
+    def test_pond5_explains_length_invalid_filename_and_collision(self):
+        accepted, _, _ = self.add_clip("A 1")
+        _, collision, _ = self.add_clip("A_1")
+        _, excluded, review_path = self.add_clip("B")
+        reviews = json.loads(review_path.read_text())
+        reviews[excluded.name]["title"] = "x" * 81
+        save(review_path, reviews)
+        records = self.publish.records()
+        records[accepted]["review"]["title"] = "x" * 80
+        reasons = {}
+        self.assertEqual(list(self.publish.eligible(records, {}, exclusions=reasons)), [accepted])
+        self.assertIn("Duplicate staging filename", reasons[collision])
+        self.assertIn("exceeds 80 characters (81 characters)", reasons[excluded])
+        with patch("stock.platforms.pond5.publishing_row", return_value=({}, "invalid", None)):
+            reasons.clear()
+            self.assertFalse(self.publish.eligible(records, {}, exclusions=reasons))
+        self.assertEqual(set(reasons.values()), {"Invalid staging filename"})
+
+    def test_publishing_moderation_requires_a_choice_and_resets_on_clip_change(self):
+        a, export_a, _ = self.add_clip("A")
+        b, export_b, _ = self.add_clip("B")
+        save(self.publish.ledger, {"pond5": {
+            a: {"filename": export_a.name, "status": "returned"},
+            b: {"filename": export_b.name, "status": "rejected"},
+        }})
+        with patch.dict("os.environ", {"DJI_STOCK_ROOT": str(self.root)}), patch(
+            "stock.publishing_page.get_library_stats", return_value=({"approved": 2, "exported": 2}, [])
+        ):
+            app = AppTest.from_file(str(FIXTURE.parents[3] / "review_app.py"))
+            app.session_state["publish-page"] = "Publishing"
+            app.run()
+            button = lambda: next(w for w in app.button if w.label == "Save moderation status")
+            select = lambda label: next(w for w in app.selectbox if w.label == label)
+            self.assertIsNone(select("Moderation outcome").value)
+            self.assertTrue(button().disabled)
+            select("Moderation outcome").set_value("published").run()
+            self.assertFalse(button().disabled)
+            select("Clip").set_value(b).run()
+            self.assertTrue(button().disabled)
+            self.assertIsNone(select("Moderation outcome").value)
+            select("Moderation outcome").set_value("published").run()
+            button().click().run()
+        self.assertEqual(self.publish.state()["pond5"][a]["status"], "returned")
+        self.assertEqual(self.publish.state()["pond5"][b]["status"], "published")
+
+    def test_publishing_scopes_counts_and_hides_registered_legacy_pilot(self):
+        for filename in POND5_PILOT:
+            source, suffix = filename[:-4].rsplit("_auto_", 1)
+            self.add_clip(source, f"auto_{suffix}")
+        self.publish.register_pond5_pilot()
+        for key in self.publish.state()["pond5"]:
+            self.publish.moderate(key, "published")
+        a, export, _ = self.add_clip("A")
+        self.add_clip("B")
+        state = self.publish.state()
+        state["pond5"][a] = {"filename": export.name, "status": "returned"}
+        save(self.publish.ledger, state)
+        with patch.dict("os.environ", {"DJI_STOCK_ROOT": str(self.root)}), patch(
+            "stock.publishing_page.get_library_stats", return_value=({"approved": 7, "exported": 7}, [])
+        ):
+            app = AppTest.from_file(str(FIXTURE.parents[3] / "review_app.py"))
+            app.session_state["publish-page"] = "Publishing"
+            app.run()
+            self.assertFalse(any("Register the five" in panel.label for panel in app.expander))
+            self.assertTrue(any("Pond5 has approved clips" in caption.value for caption in app.caption))
+            self.assertTrue(any("Advisory submission limit" in caption.value for caption in app.caption))
+            next(w for w in app.selectbox if w.label == "Country").set_value("Croatia").run()
+            self.assertTrue(any("Locally eligible for a new batch (Croatia) **1**" in text.value
+                                for text in app.markdown))
+            self.assertTrue(any("all countries" in text.value and "Published 5" in text.value
+                                for text in app.caption))
+            next(w for w in app.checkbox if "retry batch" in w.label).check().run()
+            self.assertTrue(any("Returned clips eligible for retry (Croatia) · 0" in text.value
+                                for text in app.caption))
+            self.assertTrue(next(w for w in app.button if w.label == "Prepare batch").disabled)
+            next(w for w in app.selectbox if w.label == "Platform").set_value("istock").run()
+            self.assertTrue(any("Candidates for preparation" in text.value for text in app.markdown))
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg tools required")
+    def test_pond5_checks_mp4_brand_instead_of_shared_demuxer_name(self):
+        from stock.media import probe_video
+        from stock.platforms import pond5
+        mov = self.root / "mislabeled.mp4"
+        subprocess.run(["ffmpeg", "-v", "error", "-i", str(FIXTURE), "-map", "0:v:0",
+                        "-c", "copy", "-f", "mov", str(mov)], check=True)
+        self.assertEqual(probe_video(mov)[1]["format_name"], probe_video(FIXTURE)[1]["format_name"])
+        self.probe.stop()
+        self.assertIsNone(pond5._validate_video(FIXTURE, 0, 0, 0))
+        self.assertIn("verified H.264 or HEVC MP4", pond5._validate_video(mov, 0, 0, 0))
+        video, container, duration = probe_video(FIXTURE)
+        for index, tags in enumerate((None, {}, {"major_brand": 123}), 1):
+            with self.subTest(tags=tags), patch("stock.platforms.pond5.probe_video", return_value=(
+                video, dict(container, tags=tags), duration
+            )):
+                self.assertIn("verified H.264 or HEVC MP4", pond5._validate_video(mov, 0, 0, index))
 
     @unittest.skipUnless(shutil.which("ffprobe"), "ffprobe required")
     def test_real_media_validation_and_filename_normalization(self):

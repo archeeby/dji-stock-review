@@ -96,7 +96,7 @@ class PlatformAdapterTests(unittest.TestCase):
         self.assertIsNone(filename)
         self.assertEqual(
             reason,
-            "Pond5 title/description exceeds conservative limits",
+            "Pond5 title exceeds 80 characters (81 characters)",
         )
 
     def test_unknown_platform_is_rejected(self):

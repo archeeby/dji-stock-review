@@ -27,7 +27,14 @@ originals/*.MP4
 
 Publishing reads current Approved exports and their source manifests. Adobe, Pond5 and
 Shutterstock continue to stage hard links from Approved exports and use their existing
-metadata and publication workflows. The standalone platform export CLI remains unchanged.
+metadata and publication workflows. The legacy `export_stock_platforms.py` CLI
+writes separate `upload/` folders and bypasses Publishing's publication ledger and media
+preflight. Pond5 legacy exports use the `name` and `Created` columns and a seven-keyword
+minimum. Publishing uses `Title`, optional `Price`, and a ten-keyword minimum. These
+are local workflow contracts. Uploaded records stay staged until a confirmed submission
+or cancellation. The ledger records local statuses, and reconciliation artifacts can
+retain marketplace IDs and reasons. Quotas shown in Publishing describe submission
+policy. The marketplace dashboard supplies current slot availability.
 
 iStock Full HD is an optional, versioned technical profile used only in Prepare Batch
 and its explicit retry operation. A compatible Approved MP4 is staged directly. An
@@ -88,14 +95,14 @@ Runtime data lives in `~/workspace/DroneStock/originals`, `metadata`, and `expor
 2. `run_batch.py` uses macOS-specific `sysctl kern.thermal_pressure` and `memory_pressure` checks. Their failures are handled, but Ubuntu has no equivalent monitoring and logs may misleadingly imply a health check occurred.
 3. A `pyproject.toml` now declares the three external Python dependencies, but versions are not locked and model digests are not pinned. Installation still needs validation.
 4. The Ollama endpoint and model tags are hardcoded.
-5. The full pipeline requires real or representative video, sufficient RAM/storage, and local Ollama models. Automated integration tests are not established.
-6. Ubuntu support and cross-platform CI are planned, not yet proven.
+5. The full pipeline requires real or representative video, sufficient RAM/storage, and local Ollama models. Automated real-media integration tests and a separate opt-in Ollama test cover selected stages.
+6. Ubuntu Python 3.12 fixture tests run in hosted CI. macOS remains the primary development and local acceptance environment.
 
 ## Cross-platform implementation plan
 
 - Centralize project/data root and Ollama endpoint in configuration; preserve existing defaults.
 - Validate and lock Python dependencies and the new installable development setup.
 - Separate optional health monitoring from batch processing, with macOS and Linux implementations or explicit opt-out.
-- Add lightweight fixture-based unit tests and GitHub Actions on Ubuntu and macOS; avoid downloading model weights in ordinary CI.
+- Maintain fixture-based checks on Ubuntu CI and local macOS. Keep heavyweight model checks opt-in.
 - Add opt-in end-to-end smoke tests using a small permitted sample clip and locally installed Ollama models.
 - Verify clean Ubuntu x86_64 and macOS ARM64 installs, then update support status.
