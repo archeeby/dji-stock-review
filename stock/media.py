@@ -15,7 +15,7 @@ def file_digest(path):
 def probe_video(path):
     result = subprocess.run(
         ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
-         "stream=codec_name,avg_frame_rate,duration,duration_ts,time_base:format=format_name,duration",
+         "stream=codec_name,avg_frame_rate,duration,duration_ts,time_base:format=format_name,duration:format_tags=major_brand",
          "-of", "json", str(path)],
         capture_output=True, check=True, timeout=15,
     )

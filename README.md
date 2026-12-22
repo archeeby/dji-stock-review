@@ -36,9 +36,11 @@ Open **Publishing** in Streamlit and choose a platform, optional country, and ba
 
 Select only the files that succeeded. **Mark as uploaded** records receipt and keeps the files staged. **Mark as submitted & clean** records submission for review and removes only those staged links. Unconfirmed files remain in the batch. **Cancel batch** clears the managed staging and preserves all confirmed statuses, including uploads that can be marked submitted later. Use **Update moderation status** to record outcomes and the explicit retry option to prepare returned clips. The ledger lives in `metadata/publications.json`.
 
-The five known Pond5 pilot clips can be registered through an explicit action that verifies local filenames and records their marketplace IDs as submitted. The optional Pond5 price uses the CSV's USD field. The submission limit shown is advisory. Local technical checks and prior submission do not establish Pond5 moderation or acceptance of non-native MP4 or 2720×1530 footage. [Pond5 CSV guidance](https://contributor.pond5.com/getting-started/preparing-your-files/) · [Pond5 footage requirements](https://contributor.pond5.com/getting-started/preparing-your-files-2/footage/)
+Older workspaces can recover the five Pond5 pilot records through the legacy registration action, which verifies filenames and records the known IDs. The optional Pond5 price uses the CSV's USD field. The submission limit shown is advisory. Pond5 recommends preserving native resolution, aspect ratio, and frame rate, and lists non-native MP4 as unsupported. Pond5 has approved clips from our existing H.264 MP4 export workflows. Local preflight checks do not guarantee marketplace acceptance. [Pond5 CSV guidance](https://contributor.pond5.com/getting-started/preparing-your-files/) · [Pond5 footage requirements](https://contributor.pond5.com/getting-started/preparing-your-files-2/footage/)
 
 Adobe batches use the official five-column UTF-8 CSV template. The default category is Travel (21). To set a different numeric category for a specific clip, add its original export filename and category number under the `adobe` object in `metadata/platform_category_overrides.json` before preparing the batch. Set the Contributor Portal metadata language to match your titles and keywords. **Regenerate CSV** upgrades a previously prepared Adobe batch in place and preserves category numbers already saved in its manifest. [Adobe CSV requirements](https://helpx.adobe.com/stock/contributor/manage-your-portfolio/csv-requirements-content.html)
+
+Shutterstock **Regenerate CSV** repairs saved category rows in place and preserves batch membership and publication status.
 
 Adobe and Pond5 Publishing check the exported video stream for the full 5–60-second duration range. Publishing shows measured exclusions and flags short clips in an existing batch while preserving its membership and recorded outcomes. A new Approved export that falls short is retried using the original frame timestamps inside its approved interval. If the interval has too few frames, adjust the trim in Review. Existing matching exports are reused and need a separate approved repair if their actual durations are too short.
 
@@ -53,7 +55,7 @@ a production pilot. The local profile does not include an ESP CSV or upload inte
 ## Platform status
 
 - macOS Apple Silicon: primary development environment; no automated clean-machine verification yet.
-- Ubuntu Linux x86_64: **target platform, not yet validated**. Cross-platform CI, dependency locking, and health-monitoring refactoring are planned.
+- Ubuntu Linux x86_64: Python 3.12 fixture and real-media regressions run in hosted CI. Full production operation and a clean local installation remain separate checks.
 
 No original videos, generated metadata, exports, or model weights are included in this repository.
 

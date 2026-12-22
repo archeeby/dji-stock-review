@@ -18,8 +18,9 @@ LABEL = "Pond5"
 PRICE_LABEL = "Price per clip (USD)"
 SUBMISSION_LIMIT = "100 videos per rolling 7 days"
 PUBLISHING_NOTE = (
-    "Pond5 lists non-native MP4 as unsupported. The submitted pilot is evidence of "
-    "submission only. Confirm moderation and format compatibility before a wider upload."
+    "Pond5 recommends preserving native resolution, aspect ratio, and frame rate, and lists "
+    "non-native MP4 as unsupported. Pond5 has approved clips from our existing H.264 MP4 export workflows. "
+    "Local preflight checks do not guarantee marketplace acceptance."
 )
 
 COLUMNS = (
@@ -44,7 +45,9 @@ def make_row(record, keywords):
     if len(keywords) < 7:
         return None, None, "fewer than 7 keywords"
 
-    if len(title) > 80 or len(description) > 500:
+    if len(title) > 80:
+        return None, None, f"Pond5 title exceeds 80 characters ({len(title)} characters)"
+    if len(description) > 500:
         return (
             None,
             None,
@@ -74,9 +77,14 @@ def _validate_video(path, size, mtime_ns, inode):
         return issue
     try:
         fps = Fraction(video["avg_frame_rate"])
+        # MOV and MP4 share an ffprobe demuxer. Require an MP4-compatible
+        # major brand rather than trusting its format-name list or suffix.
+        tags = container.get("tags")
+        brand = tags.get("major_brand") if isinstance(tags, dict) else None
         if ("mp4" not in container["format_name"].split(",")
+                or not isinstance(brand, str) or brand.strip() not in {"isom", "iso2", "iso5", "iso6", "mp41", "mp42", "avc1"}
                 or video["codec_name"] not in {"h264", "hevc"}):
-            return "Pond5 batch expects an H.264 or HEVC MP4"
+            return "Pond5 local preflight requires verified H.264 or HEVC MP4"
         if not any(abs(fps - rate) < 0.006 for rate in
                    (23.98, 24, 25, 29.97, 30, 47.95, 47.96, 48, 50, 59.94, 60)):
             return "Pond5 does not list this frame rate"

@@ -33,13 +33,15 @@ def _show_batch_controls(publish):
     exclusions = {}
     with st.spinner("Checking eligible clips…"):
         counts = publish.counts(records, state, batch, country, exclusions=exclusions)
-    st.write(f"Library approved **{totals['approved']}** · Exported **{totals['exported']}** · "
-             f"Eligible for a new batch **{counts['eligible']}**")
-    st.caption("Recorded for this platform · " + " · ".join(
+    scope = country or "All countries"
+    pool_label = "Candidates for preparation" if publish.profiles else "Locally eligible for a new batch"
+    st.write(f"Library totals · Approved **{totals['approved']}** · Exported **{totals['exported']}**")
+    st.write(f"{pool_label} ({scope}) **{counts['eligible']}**")
+    st.caption("Recorded for this platform (all countries) · " + " · ".join(
         f"{status.title()} {counts.get(status, 0)}" for status in STATUSES))
 
     if limit := getattr(publish.adapter, "SUBMISSION_LIMIT", None):
-        st.caption(f"Advisory limit · {limit}. Check your marketplace dashboard for live availability.")
+        st.caption(f"Advisory submission limit · {limit}. Check your marketplace dashboard for available slots.")
     if note := getattr(publish.adapter, "PUBLISHING_NOTE", None):
         st.caption(note)
 
@@ -47,7 +49,7 @@ def _show_batch_controls(publish):
     if publish.platform == "pond5" and not set(POND5_PILOT.values()) <= {
         row.get("item_id") for row in platform_state.values()
     }:
-        with st.expander("Register the five previously submitted Pond5 pilot clips"):
+        with st.expander("Legacy recovery · Register the five Pond5 pilot clips"):
             for name, item_id in POND5_PILOT.items():
                 st.text(f"{name} · {item_id}")
             if st.button("Record these five as submitted"):
@@ -55,6 +57,7 @@ def _show_batch_controls(publish):
                 st.rerun()
 
     if batch:
+        st.caption("Finish or cancel the current batch before preparing another one.")
         _show_active(publish, state, batch, records)
     else:
         retry = st.checkbox("Prepare a retry batch of returned clips")
@@ -63,7 +66,7 @@ def _show_batch_controls(publish):
         eligible = (len(publish.eligible(records, state, country=country, retry=True, exclusions=exclusions))
                     if retry else counts["eligible"])
         if retry:
-            st.caption(f"Eligible returned clips · {eligible}")
+            st.caption(f"Returned clips eligible for retry ({scope}) · {eligible}")
         size = st.number_input("Batch size", min_value=1, max_value=max(eligible, 1),
                                value=min(10, max(eligible, 1)), step=1)
         price_label = getattr(publish.adapter, "PRICE_LABEL", None)
@@ -96,11 +99,18 @@ def _show_batch_controls(publish):
                    if entry["status"] in ("submitted", *MODERATION) and key not in remaining}
     if moderatable:
         with st.expander("Update moderation status"):
-            key = st.selectbox("Clip", list(moderatable),
+            outcome_key = f"moderation-outcome:{publish.platform}"
+
+            def reset_outcome():
+                st.session_state[outcome_key] = None
+
+            key = st.selectbox("Clip", list(moderatable), key=f"moderation-clip:{publish.platform}",
                                format_func=lambda key: f"{moderatable[key]['filename']} · "
-                                                       f"{moderatable[key]['status']}")
-            status = st.selectbox("Moderation outcome", MODERATION, format_func=str.title)
-            if st.button("Save moderation status"):
+                                                       f"{moderatable[key]['status']}",
+                               on_change=reset_outcome)
+            status = st.selectbox("Moderation outcome", MODERATION, index=None, format_func=str.title,
+                                  key=outcome_key, placeholder="Select an outcome")
+            if st.button("Save moderation status", disabled=status is None):
                 publish.moderate(key, status)
                 st.rerun()
 
@@ -137,7 +147,7 @@ def _show_active(publish, state, batch, records):
             st.warning("An approval or review changed. Record any successful uploads or submissions, "
                        "then cancel and prepare a fresh batch for the rest.")
         elif issues:
-            st.warning("Some staged videos do not meet this platform's media requirements. "
+            st.warning("Some staged videos failed local media preflight. "
                        "The batch remains available for recording prior successful uploads.")
             for path, reason in issues.items():
                 st.text(f"{path.name} · {reason}")

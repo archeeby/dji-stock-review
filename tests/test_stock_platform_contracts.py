@@ -59,6 +59,11 @@ class StockPlatformContractTests(unittest.TestCase):
         self.assertTrue(a.endswith(".mp4"))
         self.assertNotEqual(a, adobe.destination_name(other))
 
+    def test_adobe_advisory_matches_csv_default(self):
+        row, _, error = make_row("adobe", self.record)
+        self.assertIsNone(error)
+        self.assertIn(f"defaults to category {row['Category']}.", adobe.PUBLISHING_NOTE)
+
     def test_adobe_requires_numeric_category_and_preserves_keyword_order(self):
         row, filename, reason = make_row("adobe", self.record)
         self.assertIsNone(reason)

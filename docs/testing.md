@@ -184,3 +184,10 @@ the page reports local media readiness and manual ESP metadata. Verify that nati
 Full HD clips share the Approved inode, while rendered clips share only their
 batch-owned rendition inode. Cancel the fixture batch and confirm that the original
 and Approved videos remain intact. Do not use the production workspace for this check.
+
+
+Publishing regressions cover explicit moderation selection, scoped local eligibility
+and retry counters, and per-clip exclusion reasons. Pond5 media checks distinguish
+MP4 and MOV even when ffprobe reports the same demuxer. CSV fixtures verify the local
+output contracts. Dashboard moderation and available submission slots are checked
+separately.

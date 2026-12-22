@@ -4,7 +4,7 @@
 
 ## 1. System prerequisites
 
-Install Git, **Python 3.12** with `venv` and `pip`, FFmpeg, and ExifTool. Python 3.12 is the recommended local development version; CI also tests 3.11. Python 3.15 is not currently verified for this project.
+Install Git, **Python 3.12** with `venv` and `pip`, FFmpeg, and ExifTool. Python 3.12 is the recommended local development version; hosted CI also runs Python 3.12. Python 3.15 is not currently verified for this project.
 
 macOS with Homebrew:
 
@@ -108,7 +108,7 @@ For the three testing levels (unit/component, lightweight real-video integration
 python -m unittest discover -s tests -v
 ```
 
-The test suite uses Python's standard-library `unittest`. The real DJI motion/candidate integration test is **enabled by default** using the versioned, immutable fixture at `tests/fixtures/dji/354022_DJI_0408.MP4`. It exercises the production analysis scripts with actual OpenCV and checks the production 5–30 second clip limits, exclusion intervals, and SHA-256 source integrity. It does not require Ollama.
+The test suite uses Python's standard-library `unittest`. The real DJI motion/candidate integration test is **enabled by default** using the versioned, immutable fixture at `tests/fixtures/dji/354022_DJI_0408.MP4`. It exercises the production analysis scripts with actual OpenCV and checks the production 5.1–30 second candidate limits, exclusion intervals, and SHA-256 source integrity. It does not require Ollama.
 
 ```bash
 python -m unittest tests.test_real_dji_motion -v

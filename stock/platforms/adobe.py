@@ -8,14 +8,14 @@ from stock.media import duration_issue, media_issues, probe_video
 from trim_bounds import MIN_CLIP_SECONDS
 
 PLATFORM = "adobe"
+DEFAULT_CATEGORY = "21"
 PUBLISHING_NOTE = (
     "Set the Adobe Contributor metadata language to English for English titles and keywords. "
-    "Review the category before submission. The default for this travel library is 21 (Travel)."
+    f"Review the category before submission. This library defaults to category {DEFAULT_CATEGORY}."
 )
 
 COLUMNS = ("Filename", "Title", "Keywords", "Category", "Releases")
 CSV_LINETERMINATOR = "\n"
-DEFAULT_CATEGORY = "21"
 
 
 def destination_name(filename):
