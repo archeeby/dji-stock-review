@@ -118,8 +118,9 @@ def _show_batch_controls(publish):
 def _progress():
     bar = st.progress(0, text="Preparing marketplace media")
 
-    def update(done, total, filename):
-        bar.progress(done / total, text=f"{done}/{total} · {filename}")
+    def update(done, total, message):
+        label = f"Clip {done + 1} of {total}" if done < total else f"{total} clips prepared"
+        bar.progress(done / total if total else 1.0, text=f"{label} · {message}")
 
     return update
 

@@ -351,8 +351,11 @@ class Publishing:
             return digests[key]
 
         for index, entry in enumerate(remaining.values(), 1):
-            if progress:
-                progress(index - 1, len(remaining), entry["filename"])
+            def report(stage: str) -> None:
+                if progress:
+                    progress(index - 1, len(remaining), f"{entry['filename']} · {stage}")
+
+            report("Checking inputs")
             original, approved, spec, stamp = self._inputs(entry)
             if entry["input"] != stamp:
                 raise ValueError(f"Media inputs changed; cancel and prepare again: {approved.name}")
@@ -362,16 +365,18 @@ class Publishing:
                     self._finish_rendition(batch, entry)
                 if entry.get("media"):
                     if self._media_current(batch, entry):
+                        report("Reusing prepared media")
                         continue
                     raise ValueError(f"Prepared media changed; cancel and prepare again: {approved.name}")
             self._clean_work(batch, entry)
             try:
                 renditions.validate(approved, profile)
             except ValueError:
-                self._render_entry(batch, entry, original, approved, spec, stamp, profile, original_digest, lock_fd)
+                self._render_entry(batch, entry, original, approved, spec, stamp, profile, original_digest, lock_fd, report)
             else:
                 if self._inputs(entry)[3] != stamp:
                     raise ValueError(f"Approved export changed during preparation: {approved.name}")
+                report("Using compatible approved export")
                 entry["media"] = dict(kind="passthrough", identity=file_identity(approved),
                                       output=_file_stamp(approved))
                 _save(self.manifest, batch)
@@ -404,7 +409,7 @@ class Publishing:
         if work.exists():
             names = {"render.mp4", "pass-0.log", "pass-0.log.temp",
                      "pass-0.log.mbtree", "pass-0.log.mbtree.temp",
-                     "render.pts", "legacy-0.pts", "legacy-1.pts"}
+                     "render.pts", "legacy.mp4", "legacy-0.pts", "legacy-1.pts"}
             files = list(work.iterdir())
             if any(path.name not in names or not stat.S_ISREG(path.lstat().st_mode) for path in files):
                 raise ValueError(f"Marketplace work directory contains unmanaged files: {work}")
@@ -413,7 +418,7 @@ class Publishing:
             work.rmdir()
         del entry["work"]
 
-    def _render_entry(self, batch, entry, original, approved, spec, stamp, profile, original_digest, lock_fd):
+    def _render_entry(self, batch, entry, original, approved, spec, stamp, profile, original_digest, lock_fd, report):
         folder = self._rendition_folder(batch)
         folder.mkdir(parents=True, exist_ok=True)
         target = folder / entry["filename"]
@@ -426,7 +431,8 @@ class Publishing:
         _save(self.manifest, batch)
         output = work / "render.mp4"
         try:
-            renditions.render(original, approved, spec, profile, output, original_digest, lock_fd=lock_fd)
+            renditions.render(original, approved, spec, profile, output, original_digest,
+                              lock_fd=lock_fd, progress=report)
             if self._inputs(entry)[3] != stamp:
                 raise ValueError(f"Original or approval changed during rendering: {approved.name}")
         except Exception:

@@ -163,16 +163,116 @@ class MarketplaceRenditionTests(unittest.TestCase):
             renditions.render(Path(spec["source"]), short, spec, self.profile,
                               self.root / "should-not-exist.mp4", file_digest)
 
-    def test_fail_closed_for_ambiguous_historical_export(self):
-        _, approved = self.clip("A")
+    def legacy(self, approved):
         manifest = approved.with_suffix(".mp4.source.json")
         spec = json.loads(manifest.read_text())
         del spec["rendering"]
         save(manifest, spec)
-        with patch("stock.renditions._encode") as encode:
+        return manifest
+
+    def test_legacy_recovery_retries_same_batch_and_reports_progress(self):
+        source, approved = self.clip("A", frames=300, start=1.01, end=6.01)
+        manifest = self.legacy(approved)
+        _, compatible = self.clip("B", size="128x72")
+        self.legacy(compatible)
+        inputs = [source, approved, manifest, self.root / "metadata/videos/A/reviews.json"]
+        before = list(map(file_digest, inputs))
+        with patch("stock.renditions._recover_selection", side_effect=ValueError("legacy failure")):
+            with self.assertRaisesRegex(ValueError, "legacy failure"):
+                self.publish.prepare(2, profile="fixture")
+        failed = self.publish.batch()
+        self.assertTrue(all(entry.get("media") is None for entry in failed["entries"].values()))
+        events = []
+        batch = self.publish.retry_preparation(failed["id"], lambda *args: events.append(args))
+        self.assertEqual(batch["id"], failed["id"])
+        self.assert_ready(batch)
+        self.assertEqual(list(map(file_digest, inputs)), before)
+        self.assertTrue((self.publish.folder / compatible.name).samefile(compatible))
+        self.assertEqual(len(renditions._timeline(self.publish.folder / approved.name)), 150)
+        messages = [message for _, _, message in events]
+        self.assertEqual(sum("Verifying legacy" in m for m in messages), 2)
+        for stage in ("1/2 (output)", "2/2 (source-pts)", "Encoding pass 2/2", "Checking frames"):
+            self.assertTrue(any(approved.name in m and stage in m for m in messages))
+        self.assertEqual(events[-1], (2, 2, "Media prepared"))
+
+    def test_legacy_equivalent_modes_and_invalid_evidence(self):
+        source, approved = self.clip("A")
+        spec = json.loads(self.legacy(approved).read_text())
+
+        def replay(command, original, lock_fd):
+            shutil.copyfile(approved, command[-1])
+
+        for signatures, error in [(("a", "a"), None), (("a", None), "timestamps")]:
+            with self.subTest(signatures=signatures), patch("stock.renditions._encode", side_effect=replay), \
+                    patch("stock.renditions.frame_signature", side_effect=signatures):
+                if error:
+                    with self.assertRaisesRegex(ValueError, error):
+                        renditions.selection_mode(source, approved, spec, file_digest, self.root, None)
+                else:
+                    self.assertEqual(renditions.selection_mode(source, approved, spec, file_digest,
+                                                               self.root, None), (export_approved.OUTPUT_TRIM, "a"))
+
+    def test_legacy_changed_trim_or_bytes_cannot_establish_identity(self):
+        source, approved = self.clip("A")
+        spec = json.loads(self.legacy(approved).read_text())
+        with self.assertRaisesRegex(ValueError, "cannot be uniquely verified"):
+            renditions.selection_mode(source, approved, dict(spec, start=0.1, end=5.2),
+                                      file_digest, self.root, None)
+        with approved.open("ab") as stream:
+            stream.write(b"changed")
+        with self.assertRaisesRegex(ValueError, "cannot be uniquely verified"):
+            renditions.selection_mode(source, approved, spec, file_digest, self.root, None)
+
+    def test_legacy_requires_scratch_space_before_encoding(self):
+        source, approved = self.clip("A")
+        spec = json.loads(self.legacy(approved).read_text())
+        with patch("stock.renditions.shutil.disk_usage") as usage, patch("stock.renditions._encode") as encode:
+            usage.return_value.free = approved.stat().st_size - 1
+            with self.assertRaisesRegex(ValueError, "insufficient free space"):
+                renditions.selection_mode(source, approved, spec, file_digest, self.root, None)
+        encode.assert_not_called()
+
+    def test_legacy_rejects_different_source(self):
+        _, approved = self.clip("A")
+        other, _ = self.clip("B", size="192x108", export=False)
+        spec = json.loads(self.legacy(approved).read_text())
+        with self.assertRaisesRegex(ValueError, "cannot be uniquely verified"):
+            renditions.selection_mode(other, approved, spec, file_digest, self.root, None)
+
+    def test_inconsistent_provenance_never_enters_recovery(self):
+        source, approved = self.clip("A")
+        spec = json.loads(approved.with_suffix(".mp4.source.json").read_text())
+        spec["rendering"]["original_sha256"] = "changed"
+        with patch("stock.renditions._recover_selection") as recover:
+            with self.assertRaisesRegex(ValueError, "provenance does not match"):
+                renditions.selection_mode(source, approved, spec, file_digest, self.root, None)
+        recover.assert_not_called()
+
+    def test_legacy_recovery_still_rejects_changed_rendition_frames(self):
+        _, approved = self.clip("A")
+        self.legacy(approved)
+        signature = renditions.frame_signature
+        with patch("stock.renditions.frame_signature",
+                   side_effect=lambda path: "wrong" if path.name == "render.pts" else signature(path)):
+            with self.assertRaisesRegex(ValueError, "changed the selected original frames"):
+                self.publish.prepare(1, profile="fixture")
+        self.assertFalse((self.publish.folder / approved.name).exists())
+
+    def test_fail_closed_for_ambiguous_historical_export(self):
+        _, approved = self.clip("A")
+        self.legacy(approved)
+
+        # Model two byte-identical encodes with conflicting source timestamps.
+        def replay(command, original, lock_fd):
+            self.assertEqual(Path(command[-1]).name, "legacy.mp4")
+            shutil.copyfile(approved, command[-1])
+
+        with patch("stock.renditions._encode", side_effect=replay) as encode, \
+                patch("stock.renditions.frame_signature", side_effect=["a", "b"]):
             with self.assertRaisesRegex(ValueError, "historical approved frames cannot be uniquely verified"):
                 self.publish.prepare(1, profile="fixture")
-        encode.assert_not_called()
+        self.assertEqual(encode.call_count, 2)
+        self.assertFalse((self.publish.folder / approved.name).exists())
         batch = self.publish.batch()
         self.assertFalse(self.publish.ready(batch, {}, self.publish.records()))
         self.publish.update_batch(batch["id"], "cancel")
@@ -180,6 +280,8 @@ class MarketplaceRenditionTests(unittest.TestCase):
     def test_retry_reuses_completed_rendition_and_cleanup_preserves_status_and_unmanaged_files(self):
         _, a = self.clip("A")
         _, b = self.clip("B")
+        self.legacy(a)
+        self.legacy(b)
         render = renditions.render
 
         def fail_second(original, *args, **kwargs):
@@ -220,6 +322,7 @@ class MarketplaceRenditionTests(unittest.TestCase):
 
         def interrupt(*args, **kwargs):
             args[4].write_bytes(b"partial output")
+            (args[4].parent / "legacy.mp4").write_bytes(b"partial reproduction")
             (args[4].parent / "pass-0.log").write_bytes(b"partial log")
             raise KeyboardInterrupt
 
@@ -278,6 +381,17 @@ class MarketplaceRenditionTests(unittest.TestCase):
         self.assertFalse(self.publish.ready(batch, {}, self.publish.records()))
         self.publish.update_batch(batch["id"], "cancel")
         self.assertTrue(approved.is_file())
+
+    def test_streamlit_progress_shows_current_clip_and_stage(self):
+        from stock.publishing_page import _progress
+
+        with patch("stock.publishing_page.st.progress") as bar:
+            update = _progress()
+            update(1, 4, "A.mp4 · Encoding pass 1/2")
+            bar.return_value.progress.assert_called_once_with(
+                0.25, text="Clip 2 of 4 · A.mp4 · Encoding pass 1/2")
+            update(4, 4, "Media prepared")
+            bar.return_value.progress.assert_called_with(1.0, text="4 clips prepared · Media prepared")
 
     def test_istock_ui_exposes_manual_metadata_profile(self):
         self.clip("A", size="128x72")
