@@ -62,9 +62,13 @@ def frame_signature(path):
         return None
 
 
+def approved_output_args(target: Path) -> list[str]:
+    return ["-c:v", "libx264", "-preset", "fast", "-crf", "17",
+            "-pix_fmt", "yuv420p", str(target)]
+
+
 def render_approved(source, start, end, target, filename, stats):
-    output_args = ["-c:v", "libx264", "-preset", "fast", "-crf", "17",
-                   "-pix_fmt", "yuv420p", str(target)]
+    output_args = approved_output_args(target)
     for mode in TRIM_MODES:
         subprocess.run(render_command(source, start, end, mode,
                                       [*(frame_stats_args(stats) if stats else []), *output_args]), check=True)

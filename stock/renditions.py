@@ -1,5 +1,6 @@
 """Profiled video validation and direct-from-original rendering."""
 
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from fractions import Fraction
 import hashlib
@@ -8,7 +9,8 @@ from pathlib import Path
 import shutil
 import subprocess
 
-from export_approved import (RENDER_REVISION, TRIM_MODES, frame_signature, frame_stats_args,
+from export_approved import (RENDER_REVISION, TRIM_MODES, approved_output_args,
+                             frame_signature, frame_stats_args,
                              frame_stats_supported, render_command)
 from stock.media import file_digest, probe_video
 from trim_bounds import MIN_CLIP_SECONDS
@@ -225,7 +227,48 @@ def _frame_hashes(command: list[str], lock_fd: int | None) -> tuple[str, ...]:
                  if line and not line.startswith("#"))
 
 
-def selection_mode(original: Path, approved: Path, spec: dict, original_digest, work: Path, lock_fd: int | None) -> tuple[str, str]:
+Progress = Callable[[str], None]
+SPACE_MARGIN = 64 * 1024**2
+
+
+def _recover_selection(original: Path, approved: Path, spec: dict, work: Path,
+                       lock_fd: int | None, progress: Progress | None) -> tuple[str, str]:
+    if shutil.disk_usage(work).free < approved.stat().st_size + SPACE_MARGIN:
+        raise ValueError(f"{approved.name}: insufficient free space to verify the legacy export")
+    expected = file_digest(approved)
+    trial = work / "legacy.mp4"
+    matches = {}
+    for index, mode in enumerate(TRIM_MODES):
+        if progress:
+            progress(f"Verifying legacy export {index + 1}/{len(TRIM_MODES)} ({mode})")
+        stats = work / f"legacy-{index}.pts"
+        command = render_command(original, float(spec["start"]), float(spec["end"]), mode,
+                                 [*frame_stats_args(stats), *approved_output_args(trial)])
+        _encode(command, original, lock_fd)
+        identical = file_digest(trial) == expected
+        trial.unlink()
+        if identical:
+            signature = frame_signature(stats)
+            if not signature:
+                raise ValueError(f"{approved.name}: cannot verify reproduced source frame timestamps")
+            # Different commands can select exactly the same original frames.
+            matches.setdefault(signature, mode)
+    return _unique_selection(approved, matches)
+
+
+def _unique_selection(approved: Path, matches: dict[str, str]) -> tuple[str, str]:
+    if len(matches) != 1:
+        raise ValueError(f"{approved.name}: historical approved frames cannot be uniquely verified; "
+                         "review and re-export the approved trim before preparing this clip")
+    signature, mode = next(iter(matches.items()))
+    return mode, signature
+
+
+def selection_mode(original: Path, approved: Path, spec: dict, original_digest, work: Path,
+                   lock_fd: int | None, progress: Progress | None = None) -> tuple[str, str]:
+    if "rendering" not in spec:
+        return _recover_selection(original, approved, spec, work, lock_fd, progress)
+
     provenance = spec.get("rendering")
     if provenance is not None:
         if (not isinstance(provenance, dict) or provenance.get("revision") != RENDER_REVISION
@@ -236,33 +279,28 @@ def selection_mode(original: Path, approved: Path, spec: dict, original_digest, 
         if signature := provenance.get("frame_signature"):
             return provenance["mode"], signature
 
-    # A legacy lossy export will usually not have byte-identical decoded frames.
-    # Require positive identity evidence and a single matching selection mode.
+    # Keep decoded identity checks for exports recorded without frame stats.
     raw = ["-pix_fmt", "yuv420p", "-c:v", "rawvideo", "-threads", "1", "-f", "framehash", "-"]
     expected = _frame_hashes(["ffmpeg", "-v", "error", "-i", str(approved), "-map", "0:v:0",
                               "-an", "-fps_mode", "passthrough", *raw], lock_fd)
-    matched = []
+    matched = {}
     for index, mode in enumerate(TRIM_MODES):
         stats = work / f"legacy-{index}.pts"
         actual = _frame_hashes(render_command(original, float(spec["start"]), float(spec["end"]),
                                               mode, [*frame_stats_args(stats), *raw]), lock_fd)
         if expected and actual == expected and (signature := frame_signature(stats)):
-            matched.append((mode, signature))
-    if len(matched) != 1:
-        raise ValueError(f"{approved.name}: historical approved frames cannot be uniquely verified; "
-                         "review and re-export the approved trim before preparing this clip")
-    return matched[0]
-
+            matched.setdefault(signature, mode)
+    return _unique_selection(approved, matched)
 
 
 def render(original: Path, approved: Path, spec: dict, profile: VideoProfile,
-           output: Path, original_digest, *, lock_fd=None) -> None:
+           output: Path, original_digest, *, lock_fd=None, progress: Progress | None = None) -> None:
     """Render the proven selection only, then validate the finished rendition."""
     approved_duration = _duration(approved, profile.minimum)
     approved_timeline = _timeline(approved)
     if not frame_stats_supported():
         raise ValueError("This FFmpeg build cannot verify original frame selection; install FFmpeg 6.1 or newer")
-    mode, expected_frames = selection_mode(original, approved, spec, original_digest, output.parent, lock_fd)
+    mode, expected_frames = selection_mode(original, approved, spec, original_digest, output.parent, lock_fd, progress)
     video, _, _ = _streams(original)
     encoding = profile.encoding(video.get("codec_name", ""))
     if not _geometry(video) or not _sdr(video) or video.get("pix_fmt") != profile.pixel_format:
@@ -273,7 +311,7 @@ def render(original: Path, approved: Path, spec: dict, profile: VideoProfile,
     if not profile.allow_upscale and (width < profile.width or height < profile.height):
         raise ValueError(f"{original.name}: profile would require upscaling")
     estimated = int(approved_duration * encoding.bitrate / 8)
-    if shutil.disk_usage(output.parent).free < estimated * 2 + 64 * 1024**2:
+    if shutil.disk_usage(output.parent).free < estimated * 2 + SPACE_MARGIN:
         raise ValueError("Insufficient free space for the marketplace rendition")
     filters = (f"scale={profile.width}:{profile.height}:flags=lanczos,setsar=1,"
                "setparams=range=limited:color_primaries=bt709:color_trc=bt709:colorspace=bt709")
@@ -283,6 +321,8 @@ def render(original: Path, approved: Path, spec: dict, profile: VideoProfile,
                 "-color_trc", "bt709", "-color_primaries", "bt709"]
     if encoding.codec == "hevc":
         settings += ["-x265-params", "high-tier=0"]
+    if progress:
+        progress(f"Encoding pass 1/{encoding.passes}")
     if encoding.passes == 2:
         passlog = str(output.parent / "pass")
         command = render_command(original, float(spec["start"]), float(spec["end"]), mode,
@@ -290,11 +330,15 @@ def render(original: Path, approved: Path, spec: dict, profile: VideoProfile,
                                   "-f", "null", "-"], video_filter=filters)
         _encode(command, original, lock_fd)
         settings += ["-pass", "2", "-passlogfile", passlog]
+        if progress:
+            progress("Encoding pass 2/2")
     stats = output.parent / "render.pts"
     command = render_command(original, float(spec["start"]), float(spec["end"]), mode,
                              [*settings, *frame_stats_args(stats), "-tag:v", encoding.tag, "-movflags", "+faststart",
                               "-f", profile.container, str(output)], video_filter=filters)
     _encode(command, original, lock_fd)
+    if progress:
+        progress("Checking frames, timing and format")
     if frame_signature(stats) != expected_frames:
         raise ValueError(f"{approved.name}: rendition changed the selected original frames")
     validate(output, profile)
