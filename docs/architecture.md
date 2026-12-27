@@ -58,10 +58,30 @@ identity-verified staging files and batch renditions. Retries and cleanup recove
 Direct rendering requires FFmpeg with pre-encode frame statistics support (6.1 or newer).
 
 New candidate and edit intervals use a 5.1-second minimum. The existing Approved
-interval and the actual video stream use the 5.0-second floor. iStock readiness denotes
-technical preparation only. Complete metadata and submission manually in ESP. The
-local profile is provisional pending signed-in contributor verification, and the
-repository does not generate an ESP CSV.
+interval and the actual video stream use the 5.0-second floor. The local profile is provisional pending signed-in contributor verification.
+
+### iStock ESP metadata
+
+After staging, Prepare and Retry write `istock.csv` beside the MP4s using the
+shared atomic writer. The adapter preserves the exact staged names and approved
+text, including keyword order. Country comes from the cached GPS location.
+ExifTool and ffprobe must agree on the original recording date. The adapter
+recognizes DJI Normal and QuickShot with normal quality and checks the staged
+frame count, frame rate and duration against the original rate and approved
+trim before assigning Real Time. Unknown evidence blocks CSV generation.
+Review metadata and resolve the Getty vocabulary in ESP. Upload, submission
+and confirmation remain manual.
+
+The manifest keeps filename-only rows and trim-based media validation. A separate
+CSV receipt binds file identity and SHA-256 to the ordered remaining names,
+reviewed metadata and country. A missing or stale receipt leaves the media
+available for **Regenerate CSV**, including batches prepared before CSV support.
+Regeneration reads the selected records without restaging, encoding or writing
+the ledger. The manifest records both old and pending file identities before
+atomic replacement so a retry can recognize either after interruption. A
+foreign file or symlink blocks replacement and cleanup. Confirmation saves
+the ledger first. Uploaded clips remain in the CSV until submission or
+cancellation. Final cleanup removes the verified batch CSV.
 
 ## AI models (confirmed in code)
 

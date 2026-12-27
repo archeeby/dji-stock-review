@@ -100,12 +100,17 @@ def _price(value, adapter):
         raise ValueError("Enter a positive price with at most two decimal places") from None
 
 
+class UnmanagedCSVError(ValueError):
+    """The staged CSV cannot safely be replaced or removed."""
+
+
 class Publishing:
     def __init__(self, root: Path, platform: str):
         self.root = root.resolve()
         self.platform = platform
         self.adapter = PUBLISHING_ADAPTERS[platform]
         self.profiles = getattr(self.adapter, "PROFILES", {})
+        self.prepared_csv = getattr(self.adapter, "prepared_csv_rows", None)
         self.ledger = self.root / "metadata" / "publications.json"
         self.folder = self.root / "platforms" / platform / "publishing-batch"
         self.manifest = self.folder / "batch.json"
@@ -172,10 +177,11 @@ class Publishing:
             names.add(entry["filename"].casefold())
         return batch
 
-    def records(self):
+    def records(self, entries=None):
         approved = self.root / "exports" / "approved"
         records = {}
-        for record in load_records(self.root, include_created=False):
+        selected = None if entries is None else {self.root / e["source"] for e in entries.values()}
+        for record in load_records(self.root, include_created=False, selected=selected):
             path, source = record["path"], record["source"]
             if (not _filename(record["filename"]) or path.resolve() != path
                     or not path.is_relative_to(approved) or not source.is_file()
@@ -339,7 +345,7 @@ class Publishing:
         remaining = self.remaining(batch, state)
         if self.unexpected_files(remaining):
             raise ValueError("Publishing folder contains unmanaged files")
-        records = self.records()
+        records = self.records(remaining)
         if self.changed_reviews(remaining, records):
             raise ValueError("Verify the current approvals and original footage before preparing media")
         digests = {}
@@ -381,10 +387,12 @@ class Publishing:
                                       output=_file_stamp(approved))
                 _save(self.manifest, batch)
         with review_lock(self.ledger):
-            if self.changed_reviews(remaining, self.records()):
+            if self.changed_reviews(remaining, self.records(remaining)):
                 raise ValueError("Approvals changed during preparation")
             if not all(self._media_current(batch, entry) for entry in remaining.values()):
                 raise ValueError("Media changed before staging; cancel and prepare again")
+            if progress and self.prepared_csv:
+                progress(len(remaining), len(remaining), "Verifying metadata and writing CSV")
             self._sync(batch, self.state())
         if progress:
             progress(len(remaining), len(remaining), "Media prepared")
@@ -473,6 +481,8 @@ class Publishing:
         for name, identity in load_registry_v2(self.folder).items():
             if name not in all_entries or self._staged_identity(all_entries[name]) != identity:
                 raise ValueError("Unexpected publishing registry entry")
+        if self.prepared_csv:
+            return self._managed_csv(batch)
         if self.csv.is_symlink() or (self.csv.exists() and not self.csv.is_file()):
             raise ValueError("Unexpected publishing CSV")
         if self.csv.exists():
@@ -509,20 +519,78 @@ class Publishing:
         return any(key not in records or _review_fingerprint(records[key], trim_only=bool(self.profiles)) != entry["review"]
                    for key, entry in remaining.items())
 
+    def media_ready(self, batch, state, records):
+        """Check profiled media independently of descriptive metadata changes."""
+        entries = self.remaining(batch, state)
+        try:
+            self._profile(batch)
+            return bool(entries and not self.unexpected_files(entries)
+                        and not self.changed_reviews(entries, records)
+                        and all(self._media_current(batch, entry) and self.staged(entry)
+                                for entry in entries.values()))
+        except (OSError, ValueError):
+            return False
+
+    @staticmethod
+    def _csv_identity(path: Path) -> dict:
+        return dict(stamp=_file_stamp(path), sha256=file_digest(path))
+
+    def _managed_csv(self, batch: dict) -> dict | None:
+        if self.csv.is_symlink() or (self.csv.exists() and not self.csv.is_file()):
+            raise UnmanagedCSVError("Unsafe CSV path. Move it out of the batch folder before retrying.")
+        if not self.csv.exists():
+            return None
+        current = self._csv_identity(self.csv)
+        if current not in (batch.get("csv_file"), batch.get("previous_csv_file")):
+            raise UnmanagedCSVError("Unmanaged or changed CSV. Move it out of the batch folder before retrying.")
+        return current
+
+    @staticmethod
+    def _csv_inputs(entries: dict, records: dict) -> str:
+        # Dates and speed are bound to the verified original and media stamps.
+        values = [(key, entry["filename"], records[key]["location"].get("country"),
+                   [records[key]["review"].get(field) for field in ("description", "title", "keywords")])
+                  for key, entry in entries.items()]
+        return hashlib.sha256(json.dumps(values).encode()).hexdigest()
+
+    def _publish_prepared_csv(self, batch, state):
+        entries = self.remaining(batch, state)
+        records = self.records(entries)
+        if not self.media_ready(batch, state, records):
+            raise ValueError("Verify staged media, approvals and required title, description and keywords "
+                             "before regenerating the CSV")
+        rows = self.prepared_csv(self.folder, entries, records)
+        inputs = self._csv_inputs(entries, records)
+
+        def remember(temporary: Path) -> None:
+            # Commit both identities before the atomic rename. Either version
+            # can be present after interruption, but only the new one is ready.
+            current = self.records(entries)
+            if not self.media_ready(batch, state, current) or inputs != self._csv_inputs(entries, current):
+                raise ValueError("Media or metadata changed during CSV creation. Regenerate CSV.")
+            previous = self._check_artifacts(batch)
+            if previous:
+                batch["previous_csv_file"] = previous
+            else:
+                batch.pop("previous_csv_file", None)
+            batch["csv_file"] = self._csv_identity(temporary)
+            batch["csv_inputs"] = inputs
+            _save(self.manifest, batch)
+            if self._managed_csv(batch) != previous:
+                raise UnmanagedCSVError("CSV changed during regeneration. Check the batch folder.")
+
+        write_csv(self.csv, rows, before_replace=remember)
+        if batch.pop("previous_csv_file", None) is not None:
+            _save(self.manifest, batch)
+
     def ready(self, batch, state, records):
         if self.profiles:
-            if batch["cancelled"]:
+            receipt = self._check_artifacts(batch)
+            if not self.media_ready(batch, state, records):
                 return False
-            self._check_artifacts(batch)
-            entries = self.remaining(batch, state)
-            try:
-                self._profile(batch)
-                return bool(entries and not self.unexpected_files(entries)
-                            and not self.changed_reviews(entries, records)
-                            and all(self._media_current(batch, entry) and self.staged(entry)
-                                    for entry in entries.values()))
-            except (OSError, ValueError):
-                return False
+            return not self.prepared_csv or (
+                receipt is not None and receipt == batch.get("csv_file")
+                and self._csv_inputs(self.remaining(batch, state), records) == batch.get("csv_inputs"))
         if batch["cancelled"] or not self.csv.is_file():
             return False
         self._check_artifacts(batch)
@@ -549,6 +617,14 @@ class Publishing:
 
     def regenerate_csv(self, batch_id):
         """Upgrade active adapter rows and CSV without running staging or updating the ledger."""
+        if self.prepared_csv:
+            with self._profile_lock(), review_lock(self.ledger):
+                batch = self.batch()
+                if not batch or batch["id"] != batch_id or batch["cancelled"]:
+                    raise ValueError("The active batch changed")
+                self._check_artifacts(batch)
+                self._publish_prepared_csv(batch, self.state())
+            return
         upgrade = getattr(self.adapter, "upgrade_csv_row", None)
         if upgrade is None:
             raise ValueError("This platform does not support in-place CSV regeneration")
@@ -631,9 +707,13 @@ class Publishing:
                     raise ValueError(f"Unexpected staging symlink: {destination.name}")
                 expected[entry["filename"]] = source
             apply_sync(self.folder, expected)
-            if not self.profiles:
+            if self.prepared_csv and len(expected) == len(remaining):
+                self._publish_prepared_csv(batch, state)
+            elif not self.profiles:
                 self._write_csv(remaining)
         else:
+            if self.prepared_csv:
+                self._check_artifacts(batch)
             self.csv.unlink(missing_ok=True)
             (self.folder / REGISTRY_NAME).unlink(missing_ok=True)
             if self.profiles:

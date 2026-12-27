@@ -12,7 +12,7 @@ from pathlib import Path
 ROOT = data_root()
 
 
-def write_csv(path, rows, *, lineterminator="\r\n"):
+def write_csv(path, rows, *, lineterminator="\r\n", before_replace=None):
     """Atomically publish a nonempty set of platform rows."""
     from tempfile import NamedTemporaryFile
 
@@ -24,6 +24,8 @@ def write_csv(path, rows, *, lineterminator="\r\n"):
             writer.writeheader()
             writer.writerows(rows)
             handle.close()
+            if before_replace is not None:
+                before_replace(temporary)
             temporary.replace(path)
         finally:
             temporary.unlink(missing_ok=True)

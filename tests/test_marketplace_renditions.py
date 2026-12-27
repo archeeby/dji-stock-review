@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from fractions import Fraction
+import csv
 import json
 import os
 from pathlib import Path
@@ -32,6 +33,7 @@ class MarketplaceRenditionTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
         self.publish = Publishing(self.root, "istock")
+        save(self.root / "metadata/location_details_cache.json", {"40.4353,19.4945": {"country": "Albania"}})
         self.profile = replace(istock.FULL_HD, name="Test HD", width=128, height=72)
         profiles = patch.dict(istock.PROFILES, {"fixture": self.profile})
         profiles.start()
@@ -48,6 +50,9 @@ class MarketplaceRenditionTests(unittest.TestCase):
                         "-c:v", encoder, "-threads", "2", *args,
                         "-color_range", "tv", "-colorspace", "bt709", "-color_trc", "bt709",
                         "-color_primaries", "bt709", "-pix_fmt", "yuv420p",
+                        "-metadata", "creation_time=2025-06-11T12:30:44Z",
+                        "-metadata", "comment=Type=Normal, HQ=Normal, Mode=P",
+                        "-metadata", "location=+40.4353+019.4945/",
                         "-video_track_timescale", str(Fraction(rate).numerator), str(source)],
                        check=True, capture_output=True)
         folder = self.root / "metadata/videos" / name
@@ -69,7 +74,10 @@ class MarketplaceRenditionTests(unittest.TestCase):
 
     def assert_ready(self, batch):
         self.assertTrue(self.publish.ready(batch, self.publish.state(), self.publish.records()))
-        self.assertFalse(self.publish.csv.exists())
+        with self.publish.csv.open(encoding="utf-8", newline="") as stream:
+            rows = list(csv.DictReader(stream))
+        self.assertEqual([row["file name"] for row in rows],
+                         [entry["filename"] for entry in self.publish.remaining(batch, self.publish.state()).values()])
 
     def test_real_full_hd_source_render_and_passthrough(self):
         original, approved = self.clip("A", size="2720x1530", frames=155)
@@ -304,16 +312,18 @@ class MarketplaceRenditionTests(unittest.TestCase):
         unmanaged = folder / "unmanaged.mp4"
         unmanaged.write_bytes(b"keep")
         with patch("stock.renditions.render", side_effect=AssertionError("unexpected conversion")):
-            with self.assertRaisesRegex(ValueError, "does not support"):
-                self.publish.regenerate_csv(batch["id"])
+            self.publish.regenerate_csv(batch["id"])
+            self.assertEqual((folder / a.name).stat().st_ino, first)
             self.publish.update_batch(batch["id"], "submitted", [a_key])
             self.assertFalse((folder / a.name).exists())
+            self.assert_ready(self.publish.batch())
             self.assertTrue((folder / b.name).exists())
             self.publish.update_batch(batch["id"], "uploaded", [b_key])
             self.publish.update_batch(batch["id"], "cancel")
         self.assertEqual(self.publish.state()["istock"][a_key]["status"], "submitted")
         self.assertEqual(self.publish.state()["istock"][b_key]["status"], "uploaded")
         self.assertFalse((folder / b.name).exists())
+        self.assertFalse(self.publish.csv.exists())
         self.assertEqual(unmanaged.read_bytes(), b"keep")
         self.assertTrue(a.is_file() and b.is_file())
 
@@ -347,9 +357,12 @@ class MarketplaceRenditionTests(unittest.TestCase):
         data = json.loads(review.read_text())
         data[approved.name]["description"] = "Updated description"
         save(review, data)
-        self.assert_ready(batch)
+        self.assertTrue(self.publish.media_ready(batch, {}, self.publish.records()))
+        self.assertFalse(self.publish.ready(batch, {}, self.publish.records()))
         with patch("stock.renditions.render", side_effect=AssertionError("unexpected render")):
             self.publish.retry_preparation(batch["id"])
+        self.assert_ready(self.publish.batch())
+        self.assertIn("Updated description", self.publish.csv.read_text())
         self.assertEqual((staged.stat().st_ino, file_digest(staged)), before)
 
     def test_interruption_after_receipt_resumes_without_rerendering(self):
@@ -382,6 +395,165 @@ class MarketplaceRenditionTests(unittest.TestCase):
         self.publish.update_batch(batch["id"], "cancel")
         self.assertTrue(approved.is_file())
 
+    def test_legacy_batch_csv_matches_esp_bytes_and_preserves_receipts(self):
+        source, approved = self.clip("DJI_0064 (2)")
+        _, native = self.clip("Z", size="128x72")
+        review = self.root / "metadata/videos/DJI_0064 (2)/reviews.json"
+        data = json.loads(review.read_text())
+        data[approved.name].update(title='Vlorë "Bay"', description="Beach, Albania",
+                                   keywords="Sea, Sea, Vlorë")
+        save(review, data)
+        # Reproduce the filename-only manifest from before CSV support.
+        with patch.object(self.publish, "prepared_csv", None):
+            batch = self.publish.prepare(2, profile="fixture")
+        self.assertNotIn("csv_file", batch)
+        self.assertFalse(self.publish.csv.exists())
+        self.assertTrue(self.publish.media_ready(batch, {}, self.publish.records()))
+        self.assertFalse(self.publish.ready(batch, {}, self.publish.records()))
+        paths = [source, review, approved, approved.with_suffix(".mp4.source.json"), native,
+                 self.publish.folder / native.name, self.publish.folder / approved.name]
+        before = [(p.stat().st_ino, file_digest(p)) for p in paths]
+        expected = (
+            'file name,description,title,country,poster timecode,keywords,shot speed,date created\r\n'
+            'DJI_0064 (2)_auto_01.mp4,"Beach, Albania","Vlorë ""Bay""",Albania,,'
+            '"Sea, Sea, Vlorë",Real Time,06/11/2025\r\n'
+            'Z_auto_01.mp4,Contributor description,Contributor title,Albania,,'
+            '"one, two, three, four, five, six, seven",Real Time,06/11/2025\r\n'
+        ).encode()
+        with patch("stock.renditions.render", side_effect=AssertionError("unexpected render")), \
+                patch("stock.publications.apply_sync", side_effect=AssertionError("unexpected staging")):
+            for _ in range(2):
+                self.publish.regenerate_csv(batch["id"])
+                current = self.publish.batch()
+                self.assertEqual(current["entries"], batch["entries"])
+                self.assertEqual(self.publish.csv.read_bytes(), expected)
+                self.assert_ready(current)
+        self.assertEqual([(p.stat().st_ino, file_digest(p)) for p in paths], before)
+        self.assertFalse(self.publish.ledger.exists())
+
+    def test_csv_evidence_errors_leave_media_repairable(self):
+        _, approved = self.clip("A", size="128x72")
+        cache = self.root / "metadata/location_details_cache.json"
+        location = cache.read_bytes()
+        save(cache, {})
+        with self.assertRaisesRegex(ValueError, "country"):
+            self.publish.prepare(1, profile="fixture")
+        batch = self.publish.batch()
+        self.assertTrue((self.publish.folder / approved.name).samefile(approved))
+        cache.write_bytes(location)
+        with patch("stock.platforms.istock.get_source_date", return_value=""):
+            with self.assertRaisesRegex(ValueError, "recording date"):
+                self.publish.regenerate_csv(batch["id"])
+        for comment, rate in [("", "30"), ("Type=SlowMotion, HQ=Normal", "30"),
+                              ("Type=Normal, HQ=Normal, HQ=SlowMotion", "30"),
+                              ("Type=Normal, HQ=Normal", "0/0")]:
+            tags = {"creation_time": "2025-06-11T12:30:44Z", "comment": comment}
+            with self.subTest(comment=comment, rate=rate), patch(
+                    "stock.platforms.istock.probe_video",
+                    return_value=({"avg_frame_rate": rate}, {"tags": tags}, 5)):
+                with self.assertRaisesRegex(ValueError, "shot speed"):
+                    self.publish.regenerate_csv(batch["id"])
+        review = self.root / "metadata/videos/A/reviews.json"
+        data = json.loads(review.read_text())
+        original = review.read_bytes()
+        for field in ("title", "description", "keywords"):
+            save(review, {approved.name: dict(data[approved.name], **{field: " "})})
+            with self.assertRaisesRegex(ValueError, field):
+                self.publish.regenerate_csv(batch["id"])
+        review.write_bytes(original)
+        self.assertFalse(self.publish.csv.exists())
+        self.publish.regenerate_csv(batch["id"])
+        self.assert_ready(self.publish.batch())
+
+    def test_csv_speed_requires_matching_timing_and_mode(self):
+        source, approved = self.clip("A", size="128x72")
+        review = dict(start=0, end=5.1)
+        with self.assertRaisesRegex(ValueError, "shot speed"):
+            istock._verify_speed(approved, Fraction(60), review)
+        with self.assertRaisesRegex(ValueError, "shot speed"):
+            istock._verify_speed(approved, Fraction(30000, 1001), dict(review, end=6))
+        tags = {"creation_time": "2025-06-11T12:30:44Z", "comment": "Type=QuickShot, HQ=Normal"}
+        with patch("stock.platforms.istock.probe_video",
+                   return_value=({"avg_frame_rate": "30000/1001"}, {"tags": tags}, 5)):
+            self.assertEqual(istock._recording(source), ("06/11/2025", Fraction(30000, 1001)))
+
+    def test_csv_initial_write_failure_preserves_rendition_for_retry(self):
+        _, approved = self.clip("A")
+        with patch("stock.publications.write_csv", side_effect=OSError("interrupted CSV")):
+            with self.assertRaisesRegex(OSError, "interrupted CSV"):
+                self.publish.prepare(1, profile="fixture")
+        batch = self.publish.batch()
+        staged = self.publish.folder / approved.name
+        identity = staged.stat().st_ino
+        self.assertTrue(self.publish.media_ready(batch, {}, self.publish.records()))
+        self.assertFalse(self.publish.ready(batch, {}, self.publish.records()))
+        with patch("stock.renditions.render", side_effect=AssertionError("unexpected render")):
+            self.assert_ready(self.publish.retry_preparation(batch["id"]))
+        self.assertEqual(staged.stat().st_ino, identity)
+
+    def test_csv_interrupted_replace_and_partial_submission(self):
+        _, a = self.clip("A", size="128x72")
+        _, b = self.clip("B", size="128x72")
+        batch = self.publish.prepare(2, profile="fixture")
+        first, second = batch["entries"]
+        old = self.publish.csv.read_bytes()
+        replace_path = Path.replace
+
+        def interrupt(path, target):
+            if target == self.publish.csv:
+                raise OSError("CSV rename interrupted")
+            return replace_path(path, target)
+
+        with patch.object(Path, "replace", interrupt):
+            with self.assertRaisesRegex(OSError, "CSV rename"):
+                self.publish.update_batch(batch["id"], "submitted", [first])
+        self.assertEqual(self.publish.state()["istock"][first]["status"], "submitted")
+        self.assertEqual(self.publish.csv.read_bytes(), old)
+        self.assertFalse(self.publish.ready(self.publish.batch(), self.publish.state(), self.publish.records()))
+        self.publish.regenerate_csv(batch["id"])
+        self.assert_ready(self.publish.batch())
+        self.assertNotIn(a.name, self.publish.csv.read_text())
+        self.assertIn(b.name, self.publish.csv.read_text())
+        self.publish.update_batch(batch["id"], "submitted", [second])
+        self.assertFalse(self.publish.csv.exists() or self.publish.manifest.exists())
+        self.assertTrue(a.exists() and b.exists())
+
+    def test_foreign_csv_and_symlink_are_never_adopted_or_deleted(self):
+        self.clip("A", size="128x72")
+        batch = self.publish.prepare(1, profile="fixture")
+        path = self.publish.csv
+        foreign = self.root / "foreign.csv"
+        foreign.write_bytes(path.read_bytes())
+        foreign.replace(path)
+        with self.assertRaisesRegex(ValueError, "Unmanaged"):
+            self.publish.regenerate_csv(batch["id"])
+        path.rename(foreign)
+        path.symlink_to(foreign)
+        with self.assertRaisesRegex(ValueError, "Unsafe CSV"):
+            self.publish.update_batch(batch["id"], "cancel")
+        self.assertTrue(path.is_symlink() and foreign.is_file())
+        path.unlink()
+        self.publish.update_batch(batch["id"], "resume")
+        self.assertTrue(foreign.is_file())
+
+    def test_csv_replaced_during_validation_is_preserved(self):
+        self.clip("A", size="128x72")
+        batch = self.publish.prepare(1, profile="fixture")
+        records = self.publish.records
+        calls = 0
+
+        def replace_during_check(entries):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                self.publish.csv.write_bytes(b"foreign")
+            return records(entries)
+
+        with patch.object(self.publish, "records", side_effect=replace_during_check):
+            with self.assertRaisesRegex(ValueError, "Unmanaged"):
+                self.publish.regenerate_csv(batch["id"])
+        self.assertEqual(self.publish.csv.read_bytes(), b"foreign")
+
     def test_streamlit_progress_shows_current_clip_and_stage(self):
         from stock.publishing_page import _progress
 
@@ -393,7 +565,7 @@ class MarketplaceRenditionTests(unittest.TestCase):
             update(4, 4, "Media prepared")
             bar.return_value.progress.assert_called_with(1.0, text="4 clips prepared · Media prepared")
 
-    def test_istock_ui_exposes_manual_metadata_profile(self):
+    def test_istock_ui_regenerates_missing_csv(self):
         self.clip("A", size="128x72")
         with patch.dict(os.environ, {"DJI_STOCK_ROOT": str(self.root)}), patch("stock.publishing_page.get_library_stats",
                                                                              return_value=({"approved": 1, "exported": 1}, [])):
@@ -404,10 +576,14 @@ class MarketplaceRenditionTests(unittest.TestCase):
             app.selectbox[0].set_value("istock").run()
             profile = next(w for w in app.selectbox if w.label == "Video profile")
             profile.set_value("fixture").run()
-            next(w for w in app.button if w.label == "Prepare batch").click().run()
+            next(w for w in app.button if w.label == "Prepare batch").click().run(timeout=15)
+            self.publish.csv.unlink()
+            app.run()
+            self.assertTrue(any("CSV missing" in w.value for w in app.warning))
+            next(w for w in app.button if w.label == "Regenerate CSV").click().run(timeout=15)
         self.assertFalse(app.exception or app.error, [item.value for item in app.error])
-        self.assertTrue(any("Complete metadata" in caption.value for caption in app.caption))
-        self.assertFalse(any(w.label == "Regenerate CSV" for w in app.button))
+        self.assertTrue(any("Review metadata" in caption.value for caption in app.caption))
+        self.assertTrue(any(str(self.publish.csv) in w.value for w in app.text))
         self.assertEqual(set(PLATFORMS), {"adobe", "pond5", "shutterstock"})
 
 

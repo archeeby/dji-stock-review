@@ -46,7 +46,7 @@ def _source_gps(video, source_mtime, source_size, enrichment_mtime):
     return get_gps(video)
 
 
-def load_records(root, *, include_created=True):
+def load_records(root, *, include_created=True, selected=None):
     base = root / 'exports' / 'approved'
     location_cache = read_json(
         root / 'metadata' / 'location_details_cache.json', {}
@@ -54,7 +54,10 @@ def load_records(root, *, include_created=True):
     if not isinstance(location_cache, dict):
         location_cache = {}
     locations = {}
-    for folder in sorted(base.iterdir() if base.exists() else []):
+    folders = base.iterdir() if base.exists() else []
+    if selected is not None:
+        folders = {path.parent for path in selected}
+    for folder in sorted(folders):
         if not folder.is_dir():
             continue
         reviews = read_json(root / 'metadata' / 'videos' / folder.name / 'reviews.json', {})
@@ -64,6 +67,8 @@ def load_records(root, *, include_created=True):
             if not isinstance(review, dict) or review.get('status') != 'approved':
                 continue
             mp4 = folder / filename
+            if selected is not None and mp4 not in selected:
+                continue
             if not mp4.is_file() or mp4.stat().st_size == 0:
                 print(f'SKIP missing MP4: {mp4}')
                 continue
@@ -78,7 +83,8 @@ def load_records(root, *, include_created=True):
             except (KeyError, TypeError, ValueError):
                 print(f'SKIP invalid time values: {mp4}')
                 continue
-            if not all(str(review.get(k, '')).strip() for k in ('title', 'description', 'keywords')):
+            # Active batches can repair descriptive metadata without losing media.
+            if selected is None and not all(str(review.get(k, '')).strip() for k in ('title', 'description', 'keywords')):
                 print(f'SKIP incomplete metadata: {mp4}')
                 continue
             source_video = relocated_source(str(manifest.get('source', '')), root)

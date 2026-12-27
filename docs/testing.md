@@ -180,7 +180,8 @@ Run the focused real-media and Streamlit regressions in temporary workspaces.
 For manual acceptance, start `scripts/accept.sh` for the PR with
 `DJI_STOCK_ROOT` pointing to an isolated workspace with prepared fixture approvals.
 Choose **Publishing → iStock → Full HD**, prepare the fixture batch, and check that
-the page reports local media readiness and manual ESP metadata. Verify that native
+the page shows `istock.csv`. Confirm one row per staged MP4, then use **Regenerate CSV**
+and verify that the staged file identities stay unchanged. Verify that native
 Full HD clips share the Approved inode, while rendered clips share only their
 batch-owned rendition inode. Cancel the fixture batch and confirm that the original
 and Approved videos remain intact. Do not use the production workspace for this check.

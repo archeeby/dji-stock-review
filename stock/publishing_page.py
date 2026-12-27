@@ -7,7 +7,7 @@ import streamlit as st
 
 from library_stats import get_library_stats
 from stock.platforms import PUBLISHING_ADAPTERS
-from stock.publications import MODERATION, POND5_PILOT, STATUSES, Publishing
+from stock.publications import MODERATION, POND5_PILOT, STATUSES, Publishing, UnmanagedCSVError
 
 
 def show_publishing(root):
@@ -24,19 +24,24 @@ def show_publishing(root):
 def _show_batch_controls(publish):
     state = publish.state()
     batch = publish.batch()
-    with st.spinner("Reading approved exports…"):
-        records = publish.records()
-    totals, _ = get_library_stats()
-    options = sorted({record["location"]["country"] for record in records.values()
-                      if record["location"].get("country")})
-    country = st.selectbox("Country", [None, *options], format_func=lambda value: value or "All countries")
-    exclusions = {}
-    with st.spinner("Checking eligible clips…"):
-        counts = publish.counts(records, state, batch, country, exclusions=exclusions)
-    scope = country or "All countries"
-    pool_label = "Candidates for preparation" if publish.profiles else "Locally eligible for a new batch"
-    st.write(f"Library totals · Approved **{totals['approved']}** · Exported **{totals['exported']}**")
-    st.write(f"{pool_label} ({scope}) **{counts['eligible']}**")
+    if batch and publish.prepared_csv:
+        records = publish.records(publish.remaining(batch, state))
+        counts = publish.counts(records, state, batch)
+        exclusions = {}
+    else:
+        with st.spinner("Reading approved exports…"):
+            records = publish.records()
+        totals, _ = get_library_stats()
+        options = sorted({record["location"]["country"] for record in records.values()
+                          if record["location"].get("country")})
+        country = st.selectbox("Country", [None, *options], format_func=lambda value: value or "All countries")
+        exclusions = {}
+        with st.spinner("Checking eligible clips…"):
+            counts = publish.counts(records, state, batch, country, exclusions=exclusions)
+        scope = country or "All countries"
+        pool_label = "Candidates for preparation" if publish.profiles else "Locally eligible for a new batch"
+        st.write(f"Library totals · Approved **{totals['approved']}** · Exported **{totals['exported']}**")
+        st.write(f"{pool_label} ({scope}) **{counts['eligible']}**")
     st.caption("Recorded for this platform (all countries) · " + " · ".join(
         f"{status.title()} {counts.get(status, 0)}" for status in STATUSES))
 
@@ -127,22 +132,34 @@ def _progress():
 
 def _show_active(publish, state, batch, records):
     remaining = publish.remaining(batch, state)
-    ready = publish.ready(batch, state, records)
+    conflict = False
+    try:
+        ready = publish.ready(batch, state, records)
+    except UnmanagedCSVError as error:
+        st.error(str(error))
+        conflict = True
+        ready = False
     issues = {} if ready else publish.media_issues(
         [publish.root / entry["source"] for entry in remaining.values()])
     batch_id = batch["id"]
     st.subheader(f"Current batch · {len(remaining)} remaining of {len(batch['entries'])}")
     st.text(f"Folder  {publish.folder}")
-    if publish.profiles:
-        st.caption("Local media prepared. Complete metadata and submission manually in ESP." if ready else
-                   "Local media preparation is incomplete or needs attention.")
-    else:
+    media_ready = ready or (publish.profiles and publish.media_ready(batch, state, records))
+    if not publish.profiles or publish.prepared_csv:
         st.text(f"CSV     {publish.csv}")
-    if (remaining and hasattr(publish.adapter, "upgrade_csv_row")
-            and st.button("Regenerate CSV", disabled=publish.changed_reviews(remaining, records))):
+    if publish.profiles:
+        if ready:
+            st.caption("Local media and CSV prepared. Review metadata and keywords in ESP before submission.")
+        elif media_ready and not conflict:
+            st.warning("Media prepared. CSV missing or outdated. Regenerate CSV without encoding the clips again.")
+        elif not media_ready:
+            st.caption("Local media preparation is incomplete or needs attention.")
+    can_regenerate = publish.prepared_csv or hasattr(publish.adapter, "upgrade_csv_row")
+    disabled = (conflict or not media_ready) if publish.prepared_csv else publish.changed_reviews(remaining, records)
+    if remaining and can_regenerate and st.button("Regenerate CSV", disabled=disabled):
         publish.regenerate_csv(batch_id)
         st.rerun()
-    if not ready:
+    if not ready and not media_ready:
         changed = publish.changed_reviews(remaining, records)
         if changed:
             st.warning("An approval or review changed. Record any successful uploads or submissions, "
@@ -166,7 +183,7 @@ def _show_active(publish, state, batch, records):
         elif st.button("Resume staging or cleanup", disabled=changed or bool(issues)):
             publish.update_batch(batch_id, "resume")
             st.rerun()
-    else:
+    elif ready:
         if st.button("Open folder in Finder", disabled=sys.platform != "darwin"):
             result = subprocess.run(["open", str(publish.folder)], capture_output=True, text=True)
             if result.returncode:
