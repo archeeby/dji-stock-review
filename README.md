@@ -46,11 +46,13 @@ Adobe and Pond5 Publishing check the exported video stream for the full 5–60-s
 
 New automatic candidates and new or edited Review trims require at least 5.1 seconds to allow for frame-boundary rounding. Existing approved trims of at least 5.0 seconds keep their saved boundaries when left unchanged. Exports still require at least 5.0 seconds of measured video.
 
-iStock Full HD prepares technical media for manual ESP entry. Compatible Full HD
+iStock Full HD prepares media and an ESP metadata CSV. Compatible Full HD
 exports stage by hard link. Other eligible clips render from the verified original
 into a batch-owned rendition. A historical export with unverified frame selection is
 blocked. Confirm the current Getty Creative Video profile and metadata policy before
-a production pilot. The local profile does not include an ESP CSV or upload integration.
+publishing. Use **Regenerate CSV** for an existing media-ready batch or after
+editing approved descriptions. Review and disambiguate keywords in ESP. Uploads
+and submission remain manual.
 
 ## Platform status
 
