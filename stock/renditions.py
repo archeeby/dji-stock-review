@@ -205,6 +205,15 @@ def _duration_matches_samples(path: Path, reported: Fraction, sample_end: Fracti
     return reported in (Fraction(lower, scale), Fraction(upper, scale))
 
 
+def matches_rounded_cfr_duration(path: Path, reported: Fraction, count: int, rate: Fraction) -> bool:
+    """Verify every sample before accepting a rounded MP4 duration for CSV speed evidence."""
+    samples = _sample_timing(path)
+    return (len(samples) == count
+            and all(pts == index / rate and duration == 1 / rate
+                    for index, (pts, duration) in enumerate(samples))
+            and _duration_matches_samples(path, reported, count / rate))
+
+
 def _same_sample_timing(approved: Path, output: Path, approved_duration: Fraction,
                         output_duration: Fraction) -> bool:
     samples = _sample_timing(approved)

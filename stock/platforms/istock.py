@@ -7,7 +7,7 @@ import subprocess
 
 from stock.media import probe_video
 from stock.records import get_source_date
-from stock.renditions import Encoding, VideoProfile
+from stock.renditions import Encoding, VideoProfile, matches_rounded_cfr_duration
 
 LABEL = "iStock"
 COLUMNS = ("file name", "description", "title", "country", "poster timecode", "keywords",
@@ -52,8 +52,13 @@ def _verify_speed(path: Path, rate: Fraction, review: dict) -> None:
     try:
         video, _, duration = probe_video(path)
         trim = Fraction(str(review["end"])) - Fraction(str(review["start"]))
-        if (rate <= 0 or Fraction(video["avg_frame_rate"]) != rate
-                or int(video["nb_frames"]) != duration * rate or abs(trim - duration) > 1 / rate):
+        count = int(video["nb_frames"])
+        if rate <= 0 or Fraction(video["avg_frame_rate"]) != rate or count <= 0:
+            raise ValueError
+        exact = count / rate
+        if abs(trim - exact) > 1 / rate:
+            raise ValueError
+        if duration != exact and not matches_rounded_cfr_duration(path, duration, count, rate):
             raise ValueError
     except (OSError, KeyError, ValueError, TypeError, ZeroDivisionError, subprocess.SubprocessError) as error:
         raise ValueError(f"{path.name}: verify shot speed against original frame rate and approved trim") from error

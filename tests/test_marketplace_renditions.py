@@ -141,6 +141,27 @@ class MarketplaceRenditionTests(unittest.TestCase):
         with patch("stock.renditions._sample_timing", side_effect=[samples, shifted]):
             self.assertFalse(renditions._same_sample_timing(approved, output, exact, rounded))
 
+    def test_esp_speed_accepts_only_verified_movie_clock_rounding(self):
+        _, approved = self.clip("A", frames=155)
+        path = self.root / "movie-clock.mp4"
+        subprocess.run(["ffmpeg", "-v", "error", "-i", str(approved), "-c", "copy",
+                        "-movie_timescale", "1000", str(path)], check=True)
+        video, container, _ = probe_video(path)
+        # Ubuntu FFmpeg 8 reports 5.105 s, while the actual 153 packets span 5.1051 s.
+        rate = Fraction(30000, 1001)
+        review = dict(start=0, end=5.1)
+        rounded = Fraction(5105, 1000)
+        with patch("stock.platforms.istock.probe_video", return_value=(video, container, rounded)):
+            istock._verify_speed(path, rate, review)
+            samples = renditions._sample_timing(path)
+            shifted = samples[:1] + ((samples[1][0] + Fraction(1, 30000), samples[1][1]),) + samples[2:]
+            with patch("stock.renditions._sample_timing", return_value=shifted):
+                with self.assertRaisesRegex(ValueError, "shot speed"):
+                    istock._verify_speed(path, rate, review)
+        with patch("stock.platforms.istock.probe_video", return_value=(video, container, Fraction(5104, 1000))):
+            with self.assertRaisesRegex(ValueError, "shot speed"):
+                istock._verify_speed(path, rate, review)
+
     def test_hevc_preserves_codec_from_original_instead_of_approved_export(self):
         original, approved = self.clip("A", encoder="libx265")
         self.assertEqual(probe_video(original)[0]["codec_name"], "hevc")
